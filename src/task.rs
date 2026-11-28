@@ -7230,6 +7230,10 @@ fn sys_rt_sigprocmask(how: i32, set: u64, oldset: u64) -> i64 {
 //        cr2, fpstate, reserved[8] }
 //   304  ucontext sigmask
 const SIG_FRAME_SIZE: u64 = 320;
+// x86-64 SysV leaves 128 bytes below RSP as the red zone. Linux places the
+// signal frame below that gap; writing straight at RSP-320 clobbers live data
+// in leaf functions (busybox ping's SIGINT path faulted exactly this way).
+const SIG_RED_ZONE: u64 = 128;
 const SIG_PRETCODE: u64 = 0;
 const SIG_UC: u64 = 8;
 const SIG_MCTX: u64 = 48;
@@ -7341,7 +7345,7 @@ exit_task(128 + sigi);
             let rbx = sig_read_u64(kstack + 112);
             let user_r10 = sig_read_u64(orig_rsp - 8); // arg4 the entry pushed
 
-            let frame = (orig_rsp - SIG_FRAME_SIZE) & !0xF;
+            let frame = (orig_rsp - SIG_RED_ZONE - SIG_FRAME_SIZE) & !0xF;
             sig_write_u64(frame + SIG_PRETCODE, act.restorer);
             sig_write_u64(frame + SIG_SIGMASK, TASKS[idx].sig_blocked);
             sig_write_u64(frame + SIG_R8, r8);

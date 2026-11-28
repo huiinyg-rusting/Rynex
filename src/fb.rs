@@ -401,6 +401,20 @@ pub fn erase_to_bottom() {
 
 pub fn write_char(c: char) {
     let _g = FB_LOCK.lock();
+    write_char_locked(c);
+}
+
+// Batch variant: callers that already hold FB_LOCK (vga::write_str) use this
+// to avoid a lock/unlock pair per character. draw_glyph_locked() and friends
+// all assume the lock is held.
+pub fn write_str(s: &str) {
+    let _g = FB_LOCK.lock();
+    for c in s.chars() {
+        write_char_locked(c);
+    }
+}
+
+fn write_char_locked(c: char) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }

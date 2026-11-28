@@ -94,94 +94,109 @@ pub fn clear() {
 }
 
 pub fn write_str(s: &str) {
-    let mut cs = s.chars();
-    while let Some(c) = cs.next() {
-        if c == '\x1b' && cs.clone().next() == Some('[') {
-            // ANSI CSI sequence: ESC [ params... final. final is the first
-            // byte in 0x40..=0x7E after the '[' that starts the sequence.
-            cs.next(); // consume '['
-            let mut params: [u8; 64] = [0; 64];
-            let mut plen = 0;
-            let mut finalc = 0u8;
-            loop {
-                match cs.next() {
-                    Some(nc) => {
-                        let v = nc as u32;
-                        if (0x40..=0x7E).contains(&v) {
-                            finalc = v as u8;
-                            break;
-                        } else if plen < params.len() && v < 0x80 {
-                            params[plen] = v as u8;
-                            plen += 1;
-                        }
-                    }
-                    None => {
-                        // Truncated sequence: treat as SGR (harmless reset).
-                        finalc = b'm';
+    // Ordinary text is sent to the framebuffer in runs. Doing one FB_LOCK
+    // acquisition per character made large banners (fastfetch) and shell
+    // output visibly crawl; the ANSI parser below only splits at escapes and
+    // control characters, so a whole line is usually one lock/unlock pair.
+    let mut run_start: Option<usize> = None;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == '\x1b' {
+            flush_run(s, run_start.take(), i);
+            if it.peek().map(|&(_, nc)| nc) == Some('[') {
+                it.next(); // consume '['
+                let mut params: [u8; 64] = [0; 64];
+                let mut plen = 0;
+                let mut finalc = 0u8;
+                while let Some((_, nc)) = it.next() {
+                    let v = nc as u32;
+                    if (0x40..=0x7E).contains(&v) {
+                        finalc = v as u8;
                         break;
+                    } else if plen < params.len() && v < 0x80 {
+                        params[plen] = v as u8;
+                        plen += 1;
                     }
                 }
-            }
-            let p = &params[..plen];
-            if finalc == b'm' {
-                parse_sgr(p);
-            } else if finalc == b'J' {
-                // Erase display: ESC[J / ESC[0J = to bottom, ESC[2J = all
-                if p.is_empty() || p == b"0" {
-                    erase_to_bottom();
-                } else if p == b"2" {
-                    clear_screen();
-                }
-            } else if finalc == b'H' {
-                // Cursor home
-                if using_fb() {
-                    crate::fb::home();
-                } else {
-                    unsafe { COL = 0; ROW = 0; }
-                    sync_cursor();
+                // Truncated sequence: treat as SGR (harmless reset).
+                if finalc == 0 { finalc = b'm'; }
+                let p = &params[..plen];
+                if finalc == b'm' {
+                    parse_sgr(p);
+                } else if finalc == b'J' {
+                    if p.is_empty() || p == b"0" {
+                        erase_to_bottom();
+                    } else if p == b"2" {
+                        clear_screen();
+                    }
+                } else if finalc == b'H' {
+                    if using_fb() {
+                        crate::fb::home();
+                    } else {
+                        unsafe { COL = 0; ROW = 0; }
+                        sync_cursor();
+                    }
                 }
             }
             continue;
         }
         match c {
-            '\n' => {
-                if using_fb() {
-                    crate::fb::newline();
-                } else {
-                    vga_newline();
-                }
-            }
-            '\r' => {
-                if using_fb() {
-                    crate::fb::carriage_return();
-                } else {
-                    unsafe { COL = 0; }
-                    sync_cursor();
-                }
-            }
-            '\x08' => {
-                // Backspace: move cursor one column left and clear the cell.
-                if using_fb() {
-                    crate::fb::backspace();
-                } else {
-                    unsafe {
-                        if COL > 0 {
-                            COL -= 1;
-                            let offset = (ROW * WIDTH + COL) * 2;
-                            VGA_BUF.add(offset).write_volatile(b' ');
-                            VGA_BUF.add(offset + 1).write_volatile(color_attr());
+            '\n' | '\r' | '\x08' | '\t' => {
+                flush_run(s, run_start.take(), i);
+                match c {
+                    '\n' => {
+                        if using_fb() { crate::fb::newline(); } else { vga_newline(); }
+                    }
+                    '\r' => {
+                        if using_fb() {
+                            crate::fb::carriage_return();
+                        } else {
+                            unsafe { COL = 0; }
                             sync_cursor();
                         }
                     }
+                    '\x08' => {
+                        if using_fb() {
+                            crate::fb::backspace();
+                        } else {
+                            unsafe {
+                                if COL > 0 {
+                                    COL -= 1;
+                                    let offset = (ROW * WIDTH + COL) * 2;
+                                    VGA_BUF.add(offset).write_volatile(b' ');
+                                    VGA_BUF.add(offset + 1).write_volatile(color_attr());
+                                    sync_cursor();
+                                }
+                            }
+                        }
+                    }
+                    '\t' => {
+                        let spaces = 4 - (unsafe { COL } % 4);
+                        for _ in 0..spaces {
+                            if using_fb() { crate::fb::write_str(" "); } else { vga_put(b' '); }
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
-            '\t' => {
-                let spaces = 4 - (unsafe { COL } % 4);
-                for _ in 0..spaces {
-                    write_char(' ');
-                }
+            _ => {
+                if run_start.is_none() { run_start = Some(i); }
             }
-            _ => write_char(c),
+        }
+    }
+    flush_run(s, run_start, s.len());
+}
+
+fn flush_run(s: &str, start: Option<usize>, end: usize) {
+    let st = match start { Some(v) => v, None => return };
+    if st >= end { return; }
+    let run = &s[st..end];
+    if using_fb() {
+        crate::fb::write_str(run);
+    } else {
+        for c in run.chars() {
+            let b = if c.is_ascii() { c as u8 } else { b'?' };
+            vga_put(b);
         }
     }
 }

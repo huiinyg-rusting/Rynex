@@ -205,13 +205,28 @@ impl TtyDevice {
         }
     }
 
+    fn flush_vga_run(data: &[u8], start: &mut Option<usize>, end: usize) {
+        let st = match start.take() {
+            Some(v) => v,
+            None => return,
+        };
+        if st >= end { return; }
+        // The run only contains bytes in 0x20..=0x7E, so this is valid UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&data[st..end]) };
+        crate::vga::write_str(s);
+    }
+
     fn write_output(&self, data: &[u8]) -> usize {
-        let mut written = 0;
+        // One locked, FIFO-aware serial write for the whole buffer instead of
+        // a lock + port wait per byte. The screen path batches printable runs
+        // for the same reason (one FB_LOCK per line, not per character).
+        crate::serial::write_bytes(data);
+        let written = data.len();
         let mut esc_buf = [0u8; 64];
         let mut esc_len = 0usize;
         let mut in_esc = false;
-        for &c in data {
-            crate::serial::write_char(c as char);
+        let mut run_start: Option<usize> = None;
+        for (i, &c) in data.iter().enumerate() {
             if in_esc {
                 if esc_len < esc_buf.len() {
                     esc_buf[esc_len] = c;
@@ -236,15 +251,19 @@ impl TtyDevice {
                     esc_len = 0;
                 }
             } else if c == 0x1B {
+                Self::flush_vga_run(data, &mut run_start, i);
                 in_esc = true;
                 esc_buf[0] = c;
                 esc_len = 1;
                 // A lone ESC with no following byte: emit nothing (keep pending)
+            } else if (0x20..=0x7E).contains(&c) {
+                if run_start.is_none() { run_start = Some(i); }
             } else {
+                Self::flush_vga_run(data, &mut run_start, i);
                 self.put_char_raw(c);
             }
-            written += 1;
         }
+        Self::flush_vga_run(data, &mut run_start, data.len());
         written
     }
 

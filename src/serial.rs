@@ -42,25 +42,42 @@ fn write_byte_unlocked(byte: u8) {
     outb(COM1, byte);
 }
 
+// init() enables the 16550 FIFO (depth 16). Waiting for THRE before every
+// single byte costs a port read + spin per character; the FIFO lets us queue
+// a short burst after one readiness check. 8 bytes is half the FIFO, leaving
+// headroom even if a byte is still shifting out when THRE asserts.
+const TX_FIFO_CHUNK: usize = 8;
+
+fn write_bytes_unlocked(bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        while (inb(COM1 + 5) & 0x20) == 0 {
+            cpu_pause();
+        }
+        let n = core::cmp::min(TX_FIFO_CHUNK, bytes.len() - i);
+        for &b in &bytes[i..i + n] {
+            outb(COM1, b);
+        }
+        i += n;
+    }
+}
+
 pub fn write_byte(byte: u8) {
+    write_bytes(&[byte]);
+}
+
+pub fn write_bytes(bytes: &[u8]) {
     let _g = SERIAL_LOCK.lock();
-    write_byte_unlocked(byte);
+    write_bytes_unlocked(bytes);
 }
 
 pub fn write_str(s: &str) {
-    let _g = SERIAL_LOCK.lock();
-    for &b in s.as_bytes() {
-        write_byte_unlocked(b);
-    }
+    write_bytes(s.as_bytes());
 }
 
 pub fn write_char(c: char) {
-    let _g = SERIAL_LOCK.lock();
     let mut buf = [0u8; 4];
-    let encoded = c.encode_utf8(&mut buf);
-    for &b in encoded.as_bytes() {
-        write_byte_unlocked(b);
-    }
+    write_bytes(c.encode_utf8(&mut buf).as_bytes());
 }
 
 pub fn write_dec(val: u64) {
