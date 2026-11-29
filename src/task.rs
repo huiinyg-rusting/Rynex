@@ -1460,6 +1460,20 @@ pub fn yield_now_force() {
     force_schedule();
 }
 
+/// Forced yield that does NOT refresh the time slice. Blocking I/O loops use
+/// this so they still re-poll the device but cannot monopolise the CPU: once
+/// the remaining slice expires the timer can preempt them and let services run.
+pub fn yield_now_force_no_refill() {
+    let id = cur_task().load(Ordering::SeqCst);
+    if id == 0 { return; }
+
+    if task_ref(id).state == TaskState::Running {
+        task_mut(id).state = TaskState::Ready;
+    }
+
+    force_schedule();
+}
+
 pub fn exit_task(code: i32) {
     let id = cur_task().load(Ordering::SeqCst);
     if id == 0 { return; }

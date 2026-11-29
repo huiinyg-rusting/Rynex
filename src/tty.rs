@@ -362,17 +362,18 @@ impl VnodeOps for TtyDevice {
                 self.push_input(c);
                 continue;
             }
-            // No input available. The kernel disables timer preemption inside a
-            // syscall (syscall_entry cli + timer_schedule's in_syscall() guard),
-            // so a bare spin here would monopolize the CPU and starve every
-            // other task (observed: a blocking console read in the runit shell
-            // service froze with its threads forever). Sleep one PIT tick per
-            // iteration and re-check input on every resume -- and, critically,
-            // a BLOCKED reader lets the scheduler reach its idle loop
-            // (sti; hlt), which is what actually delivers the pending PIT
-            // edge: with only spinners on the CPU, IF stayed 0 and every
-            // timed wakeup in the system froze.
-            crate::task::sys_sleep(1);
+            // The one-byte reads used by the built-in shell block safely via
+            // sys_sleep and let the timer run the service pipeline. Larger
+            // reads (busybox ash asks for 1023 bytes) must NOT use sys_sleep:
+            // that task was observed never waking from its one-tick deadline,
+            // leaving the serial FIFO unpolled after the first prompt. Yield
+            // without refilling the slice instead: the reader re-polls on the
+            // next resume but still gets preempted so services keep running.
+            if buf.len() <= 1 {
+                crate::task::sys_sleep(1);
+            } else {
+                crate::task::yield_now_force_no_refill();
+            }
         }
     }
 
