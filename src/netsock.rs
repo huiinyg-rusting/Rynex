@@ -94,10 +94,243 @@ const META: usize = 8;
 /// next request (the alarm handler can only run at a syscall boundary).
 const RX_INTR: u16 = 0x8000;
 
+// ── AF_UNIX local sockets ──────────────────────────────────────────
+//
+// These never touch netd. A bound name is a kernel-local rendezvous key; a
+// connection owns two small message queues so read(2)/write(2) keep working
+// through the ordinary socket fd path. The queues are deliberately chunked
+// rather than byte-streaming: every write is delivered as one readable unit,
+// which is what socketpair-style users of local sockets actually rely on.
+const AF_UNIX: i32 = 1;
+const AF_INET_I32: i32 = 2;
+const KIND_INET: u8 = 0;
+const KIND_UNIX: u8 = 1;
+const KIND_UNIX_LISTEN: u8 = 2;
+const KIND_UNIX_CONN: u8 = 3;
+
+const UNIX_NAME_MAX: usize = 48;
+const UNIX_ENDPOINTS: usize = 8;
+const UNIX_CONNS: usize = 8;
+const UNIX_QUEUE_SLOTS: usize = 4;
+const UNIX_CHUNK: usize = 512;
+const UNIX_NONE: u8 = 0xff;
+const ROLE_CLIENT: u8 = 0;
+const ROLE_SERVER: u8 = 1;
+
+struct UnixQueue {
+    head: usize,
+    count: usize,
+    lens: [usize; UNIX_QUEUE_SLOTS],
+    buf: [[u8; UNIX_CHUNK]; UNIX_QUEUE_SLOTS],
+}
+
+impl UnixQueue {
+    const fn empty() -> Self {
+        UnixQueue {
+            head: 0,
+            count: 0,
+            lens: [0; UNIX_QUEUE_SLOTS],
+            buf: [[0; UNIX_CHUNK]; UNIX_QUEUE_SLOTS],
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> usize {
+        if self.count == UNIX_QUEUE_SLOTS { return 0; }
+        let i = (self.head + self.count) % UNIX_QUEUE_SLOTS;
+        let n = core::cmp::min(data.len(), UNIX_CHUNK);
+        self.buf[i][..n].copy_from_slice(&data[..n]);
+        self.lens[i] = n;
+        self.count += 1;
+        n
+    }
+
+    fn pop(&mut self, out: &mut [u8]) -> usize {
+        if self.count == 0 { return 0; }
+        let i = self.head;
+        let n = core::cmp::min(self.lens[i], out.len());
+        out[..n].copy_from_slice(&self.buf[i][..n]);
+        self.head = (i + 1) % UNIX_QUEUE_SLOTS;
+        self.count -= 1;
+        self.lens[i] = 0;
+        n
+    }
+
+    fn readable(&self) -> bool {
+        self.count != 0
+    }
+}
+
+struct UnixConn {
+    used: bool,
+    client_slot: usize,
+    server_slot: usize,
+    pending: bool,
+    client_closed: bool,
+    server_closed: bool,
+    to_server: UnixQueue,
+    to_client: UnixQueue,
+    /// Wake words for blocking waiters. Addresses are stable (static table).
+    wake_server_rx: u32,
+    wake_client_rx: u32,
+    wake_server_tx: u32,
+    wake_client_tx: u32,
+}
+
+impl UnixConn {
+    const fn empty() -> Self {
+        UnixConn {
+            used: false,
+            client_slot: 0,
+            server_slot: 0,
+            pending: false,
+            client_closed: false,
+            server_closed: false,
+            to_server: UnixQueue::empty(),
+            to_client: UnixQueue::empty(),
+            wake_server_rx: 0,
+            wake_client_rx: 0,
+            wake_server_tx: 0,
+            wake_client_tx: 0,
+        }
+    }
+
+    fn wake_all(&self) {
+        unsafe {
+            task::futex_wake(&self.wake_server_rx as *const u32, u32::MAX);
+            task::futex_wake(&self.wake_client_rx as *const u32, u32::MAX);
+            task::futex_wake(&self.wake_server_tx as *const u32, u32::MAX);
+            task::futex_wake(&self.wake_client_tx as *const u32, u32::MAX);
+        }
+    }
+}
+
+struct UnixSock {
+    kind: u8,
+    name: [u8; UNIX_NAME_MAX],
+    name_len: usize,
+    conn: usize,
+    role: u8,
+    listening: bool,
+    pending: [u8; UNIX_CONNS],
+    pending_head: usize,
+    pending_count: usize,
+    wake_accept: u32,
+}
+
+impl UnixSock {
+    const fn empty() -> Self {
+        UnixSock {
+            kind: KIND_UNIX,
+            name: [0; UNIX_NAME_MAX],
+            name_len: 0,
+            conn: UNIX_CONNS,
+            role: ROLE_CLIENT,
+            listening: false,
+            pending: [0; UNIX_CONNS],
+            pending_head: 0,
+            pending_count: 0,
+            wake_accept: 0,
+        }
+    }
+
+    fn pending_push(&mut self, id: usize) -> bool {
+        if self.pending_count == UNIX_CONNS { return false; }
+        let i = (self.pending_head + self.pending_count) % UNIX_CONNS;
+        self.pending[i] = id as u8;
+        self.pending_count += 1;
+        true
+    }
+
+    fn pending_pop(&mut self) -> Option<usize> {
+        if self.pending_count == 0 { return None; }
+        let i = self.pending_head;
+        let id = self.pending[i] as usize;
+        self.pending_head = (i + 1) % UNIX_CONNS;
+        self.pending_count -= 1;
+        Some(id)
+    }
+
+    fn pending_push_front(&mut self, id: usize) {
+        if self.pending_count == UNIX_CONNS { return; }
+        self.pending_head = if self.pending_head == 0 {
+            UNIX_CONNS - 1
+        } else {
+            self.pending_head - 1
+        };
+        self.pending[self.pending_head] = id as u8;
+        self.pending_count += 1;
+    }
+}
+
+struct UnixEndpoint {
+    used: bool,
+    name: [u8; UNIX_NAME_MAX],
+    name_len: usize,
+    slot: usize,
+    owner: u64,
+}
+
+impl UnixEndpoint {
+    const fn empty() -> Self {
+        UnixEndpoint {
+            used: false,
+            name: [0; UNIX_NAME_MAX],
+            name_len: 0,
+            slot: 0,
+            owner: 0,
+        }
+    }
+}
+
+static mut UNIX_SOCKS: [UnixSock; SOCK_MAX] = [const { UnixSock::empty() }; SOCK_MAX];
+static mut UNIX_CONN_TAB: [UnixConn; UNIX_CONNS] = [const { UnixConn::empty() }; UNIX_CONNS];
+static mut UNIX_ENDPOINT_TAB: [UnixEndpoint; UNIX_ENDPOINTS] =
+    [const { UnixEndpoint::empty() }; UNIX_ENDPOINTS];
+
+fn unix_sock(idx: usize) -> &'static mut UnixSock {
+    unsafe { &mut UNIX_SOCKS[idx] }
+}
+
+fn unix_conn(idx: usize) -> &'static mut UnixConn {
+    unsafe { &mut UNIX_CONN_TAB[idx] }
+}
+
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a == b
+}
+
+fn unix_endpoint_find(name: &[u8]) -> Option<usize> {
+    unsafe {
+        (0..UNIX_ENDPOINTS).find(|&i| {
+            let e = &UNIX_ENDPOINT_TAB[i];
+            e.used && same_name(&e.name[..e.name_len], name)
+        })
+    }
+}
+
+fn unix_endpoint_remove(slot: usize) {
+    unsafe {
+        for i in 0..UNIX_ENDPOINTS {
+            let e = &mut UNIX_ENDPOINT_TAB[i];
+            if e.used && e.slot == slot {
+                e.used = false;
+                e.name_len = 0;
+                e.owner = 0;
+            }
+        }
+    }
+}
+
+fn unix_wait(addr: *const u32) {
+    // Block until a peer wakes us. Spurious wakeups are harmless because all
+    // callers re-check their condition.
+    let _ = task::block_on_futex(addr);
+}
+
 #[derive(Clone, Copy)]
 struct SockSlot {
     used: bool,
-    /// netd's own socket id; the kernel never interprets it.
+    /// netd's own socket id; the kernel never interprets it. 0 for AF_UNIX.
     netd_id: u32,
     /// How many fd entries reference this slot. A socket is destroyed when
     /// the last one goes away, not at the first close(2): fork and dup2 both
@@ -108,11 +341,13 @@ struct SockSlot {
     /// EBADF from netd, and every nc-style program died before its first
     /// connection, while wget-style programs (no dup) ran untouched.
     refs: u32,
+    /// Dispatch tag: INET goes to netd, UNIX kinds stay in this module.
+    kind: u8,
 }
 
 impl SockSlot {
     const fn empty() -> Self {
-        SockSlot { used: false, netd_id: 0, refs: 0 }
+        SockSlot { used: false, netd_id: 0, refs: 0, kind: KIND_INET }
     }
 }
 
@@ -134,13 +369,14 @@ fn slot_of(fd: u32) -> Option<usize> {
     if s.used { Some(idx) } else { None }
 }
 
-fn alloc_slot(netd_id: u32) -> Option<usize> {
+fn alloc_slot(netd_id: u32, kind: u8) -> Option<usize> {
     let socks = unsafe { &mut SOCKS };
     for (i, s) in socks.iter_mut().enumerate() {
         if !s.used {
             s.used = true;
             s.netd_id = netd_id;
             s.refs = 1;
+            s.kind = kind;
             return Some(i);
         }
     }
@@ -151,6 +387,7 @@ fn free_slot(idx: usize) {
     let s = unsafe { &mut SOCKS[idx] };
     s.used = false;
     s.netd_id = 0;
+    s.kind = KIND_INET;
 }
 
 /// Cache of netd's IPC port. netd may not be up when the first syscall
@@ -241,9 +478,10 @@ fn netd_call(
     ret
 }
 
-/// `socket(2)`. Allocates a kernel slot plus an fd, and asks netd for a
-/// matching socket id. Only `AF_INET` + `SOCK_STREAM`/`SOCK_DGRAM` reach netd;
-/// everything else is rejected here so the error is cheap and immediate.
+/// `socket(2)`. Allocates a kernel slot plus an fd. `AF_INET` asks netd for a
+/// matching socket id; `AF_UNIX` stays kernel-local and never goes near the
+/// NIC stack. Only `SOCK_STREAM` is supported locally: that is the shape
+/// ordinary IPC callers use, and it keeps the connection state small.
 #[inline(never)]
 pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
     const AF_INET: i32 = 2;
@@ -255,12 +493,32 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
     // the facade, so accept them and keep the base type for dispatch.
     const SOCK_NONBLOCK: i32 = 0x800;
     const SOCK_CLOEXEC: i32 = 0x8_0000;
-    if domain != AF_INET {
-        return -task::EAFNOSUPPORT;
-    }
     let base_ty = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     if base_ty != SOCK_STREAM && base_ty != SOCK_DGRAM && base_ty != SOCK_RAW {
         return -task::ESOCKTYPE;
+    }
+
+    if domain == AF_UNIX {
+        if base_ty != SOCK_STREAM {
+            return -task::ESOCKTYPE;
+        }
+        let idx = match alloc_slot(0, KIND_UNIX) {
+            Some(i) => i,
+            None => return -task::EMFILE,
+        };
+        unsafe {
+            UNIX_SOCKS[idx] = UnixSock::empty();
+        }
+        return match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, task::FD_SOCK) {
+            Some(fd) => fd as i64,
+            None => {
+                free_slot(idx);
+                -task::EMFILE
+            }
+        };
+    }
+    if domain != AF_INET {
+        return -task::EAFNOSUPPORT;
     }
 
     let mut out = [0u8; 0];
@@ -272,7 +530,7 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
     }
     let netd_id = ret as u32;
 
-    let idx = match alloc_slot(netd_id) {
+    let idx = match alloc_slot(netd_id, KIND_INET) {
         Some(i) => i,
         None => {
             // Roll back netd's slot so the two tables cannot drift apart.
@@ -293,6 +551,312 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
             -task::EMFILE
         }
     }
+}
+
+// Local-socket helpers. No netd round trip happens in any of these.
+fn unix_bind_idx(idx: usize, name: &[u8]) -> i64 {
+    if name.len() > UNIX_NAME_MAX {
+        return -task::ENAMETOOLONG;
+    }
+    let u = unix_sock(idx);
+    if u.kind != KIND_UNIX || u.name_len != 0 {
+        return -task::EINVAL;
+    }
+    let mut local = [0u8; UNIX_NAME_MAX];
+    local[..name.len()].copy_from_slice(name);
+    if unix_endpoint_find(&local[..name.len()]).is_some() {
+        return -task::EADDRINUSE;
+    }
+    let eidx = unsafe {
+        (0..UNIX_ENDPOINTS).find(|&i| !UNIX_ENDPOINT_TAB[i].used)
+    };
+    let eidx = match eidx {
+        Some(i) => i,
+        None => return -task::ENOMEM,
+    };
+    unsafe {
+        let e = &mut UNIX_ENDPOINT_TAB[eidx];
+        e.used = true;
+        e.name = local;
+        e.name_len = name.len();
+        e.slot = idx;
+        e.owner = task::current_task_id();
+    }
+    let u = unix_sock(idx);
+    u.name = local;
+    u.name_len = name.len();
+    0
+}
+
+fn unix_listen_idx(idx: usize, _backlog: u32) -> i64 {
+    let u = unix_sock(idx);
+    if u.kind != KIND_UNIX || u.name_len == 0 {
+        return -task::EINVAL;
+    }
+    u.kind = KIND_UNIX_LISTEN;
+    u.listening = true;
+    0
+}
+
+fn unix_connect_idx(idx: usize, name: &[u8]) -> i64 {
+    if name.len() > UNIX_NAME_MAX {
+        return -task::ENAMETOOLONG;
+    }
+    if unix_sock(idx).kind != KIND_UNIX {
+        return -task::EINVAL;
+    }
+    let eidx = match unix_endpoint_find(name) {
+        Some(i) => i,
+        None => return -task::ECONNREFUSED,
+    };
+    let listener = unsafe { UNIX_ENDPOINT_TAB[eidx].slot };
+    if !unix_sock(listener).listening {
+        return -task::ECONNREFUSED;
+    }
+    let cid = unsafe {
+        (0..UNIX_CONNS).find(|&i| !UNIX_CONN_TAB[i].used)
+    };
+    let cid = match cid {
+        Some(i) => i,
+        None => return -task::ENOMEM,
+    };
+    {
+        let c = unix_conn(cid);
+        c.used = true;
+        c.client_slot = idx;
+        c.server_slot = 0;
+        c.pending = true;
+        c.client_closed = false;
+        c.server_closed = false;
+        c.to_server = UnixQueue::empty();
+        c.to_client = UnixQueue::empty();
+        c.wake_server_rx = 0;
+        c.wake_client_rx = 0;
+        c.wake_server_tx = 0;
+        c.wake_client_tx = 0;
+    }
+    if !unix_sock(listener).pending_push(cid) {
+        unix_conn(cid).used = false;
+        return -task::EAGAIN;
+    }
+    task::futex_wake(&unix_sock(listener).wake_accept as *const u32, 1);
+    let u = unix_sock(idx);
+    u.kind = KIND_UNIX_CONN;
+    u.conn = cid;
+    u.role = ROLE_CLIENT;
+    0
+}
+
+fn unix_accept_idx(listener: usize) -> i64 {
+    if unix_sock(listener).kind != KIND_UNIX_LISTEN {
+        return -task::EINVAL;
+    }
+    loop {
+        let wake = &unix_sock(listener).wake_accept as *const u32;
+        if unix_sock(listener).pending_count != 0 { break; }
+        unix_wait(wake);
+    }
+    let nidx = match alloc_slot(0, KIND_UNIX_CONN) {
+        Some(i) => i,
+        None => return -task::EMFILE,
+    };
+    let fd = match crate::vfs::alloc_fd(SOCK_INODE_BASE + nidx, task::FD_SOCK) {
+        Some(fd) => fd,
+        None => {
+            free_slot(nidx);
+            return -task::EMFILE;
+        }
+    };
+    let cid = match unix_sock(listener).pending_pop() {
+        Some(c) => c,
+        None => {
+            unsafe { UNIX_SOCKS[nidx] = UnixSock::empty(); }
+            let _ = crate::vfs::close_fd(fd as usize);
+            return -task::EAGAIN;
+        }
+    };
+    {
+        let c = unix_conn(cid);
+        c.server_slot = nidx;
+        c.pending = false;
+    }
+    let u = unix_sock(nidx);
+    u.kind = KIND_UNIX_CONN;
+    u.conn = cid;
+    u.role = ROLE_SERVER;
+    fd as i64
+}
+
+fn unix_send_idx(idx: usize, data: &[u8], _len: usize) -> i64 {
+    let u = unix_sock(idx);
+    if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
+        return -task::ENOTCONN;
+    }
+    let cid = u.conn;
+    let role = u.role;
+    loop {
+        let c = unix_conn(cid);
+        let peer_closed = if role == ROLE_CLIENT { c.server_closed } else { c.client_closed };
+        if peer_closed { return -task::EPIPE; }
+        let room = if role == ROLE_CLIENT {
+            c.to_server.count < UNIX_QUEUE_SLOTS
+        } else {
+            c.to_client.count < UNIX_QUEUE_SLOTS
+        };
+        if room { break; }
+        let wake = if role == ROLE_CLIENT {
+            &c.wake_client_tx as *const u32
+        } else {
+            &c.wake_server_tx as *const u32
+        };
+        unix_wait(wake);
+    }
+    let c = unix_conn(cid);
+    let (q, rx_wake) = if role == ROLE_CLIENT {
+        (&mut c.to_server, &c.wake_server_rx as *const u32)
+    } else {
+        (&mut c.to_client, &c.wake_client_rx as *const u32)
+    };
+    let n = q.push(data) as i64;
+    if n > 0 {
+        task::futex_wake(rx_wake, 1);
+    }
+    n
+}
+
+fn unix_recv_idx(idx: usize, out: &mut [u8]) -> i64 {
+    let u = unix_sock(idx);
+    if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
+        return -task::ENOTCONN;
+    }
+    let cid = u.conn;
+    let role = u.role;
+    loop {
+        let c = unix_conn(cid);
+        let ready = if role == ROLE_CLIENT {
+            c.to_client.readable()
+        } else {
+            c.to_server.readable()
+        };
+        if ready { break; }
+        let peer_closed = if role == ROLE_CLIENT { c.server_closed } else { c.client_closed };
+        if peer_closed { return 0; }
+        let wake = if role == ROLE_CLIENT {
+            &c.wake_client_rx as *const u32
+        } else {
+            &c.wake_server_rx as *const u32
+        };
+        unix_wait(wake);
+    }
+    let c = unix_conn(cid);
+    let (q, tx_wake) = if role == ROLE_CLIENT {
+        (&mut c.to_client, &c.wake_server_tx as *const u32)
+    } else {
+        (&mut c.to_server, &c.wake_client_tx as *const u32)
+    };
+    let n = q.pop(out) as i64;
+    if n > 0 {
+        task::futex_wake(tx_wake, 1);
+    }
+    n
+}
+
+fn unix_poll_idx(idx: usize, events: i16) -> i64 {
+    const POLLIN_BIT: i16 = 0x0001;
+    const POLLOUT_BIT: i16 = 0x0004;
+    let u = unix_sock(idx);
+    match u.kind {
+        KIND_UNIX_LISTEN => {
+            let mut out = 0i64;
+            if events & POLLIN_BIT != 0 && u.pending_count != 0 {
+                out |= POLLIN_BIT as i64;
+            }
+            if events & POLLOUT_BIT != 0 { out |= POLLOUT_BIT as i64; }
+            out
+        }
+        KIND_UNIX_CONN if u.conn < UNIX_CONNS => {
+            let c = unix_conn(u.conn);
+            let role = u.role;
+            let readable = if role == ROLE_CLIENT {
+                c.to_client.readable() || c.server_closed
+            } else {
+                c.to_server.readable() || c.client_closed
+            };
+            let mut out = 0i64;
+            if events & POLLIN_BIT != 0 && readable { out |= POLLIN_BIT as i64; }
+            if events & POLLOUT_BIT != 0 { out |= POLLOUT_BIT as i64; }
+            out
+        }
+        _ => if events & POLLOUT_BIT != 0 { POLLOUT_BIT as i64 } else { 0 },
+    }
+}
+
+fn unix_shutdown_idx(idx: usize, how: u32) -> i64 {
+    let u = unix_sock(idx);
+    if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
+        return -task::ENOTCONN;
+    }
+    let c = unix_conn(u.conn);
+    if how == 0 { return 0; } // SHUT_RD: no in-flight data is discarded.
+    if u.role == ROLE_CLIENT { c.client_closed = true; } else { c.server_closed = true; }
+    c.wake_all();
+    0
+}
+
+fn unix_close_idx(idx: usize) {
+    let u = unix_sock(idx);
+    match u.kind {
+        KIND_UNIX_LISTEN => unix_endpoint_remove(idx),
+        KIND_UNIX_CONN if u.conn < UNIX_CONNS => {
+            let cid = u.conn;
+            {
+                let c = unix_conn(cid);
+                if u.role == ROLE_CLIENT { c.client_closed = true; } else { c.server_closed = true; }
+                c.wake_all();
+                if c.client_closed && c.server_closed {
+                    c.used = false;
+                    c.to_server = UnixQueue::empty();
+                    c.to_client = UnixQueue::empty();
+                }
+            }
+        }
+        _ => {}
+    }
+    unsafe {
+        UNIX_SOCKS[idx] = UnixSock::empty();
+    }
+}
+
+/// Drop bound names still owned by a task that exited without close(2).
+pub fn cleanup_for_task(id: u64) {
+    unsafe {
+        for i in 0..UNIX_ENDPOINTS {
+            let e = &mut UNIX_ENDPOINT_TAB[i];
+            if e.used && e.owner == id { e.used = false; e.name_len = 0; e.owner = 0; }
+        }
+    }
+}
+
+/// Address-family tag used by the syscall layer to fill sockaddr_un vs sockaddr_in.
+pub fn sock_family(fd: u32) -> i32 {
+    match slot_of(fd) {
+        Some(i) => unsafe {
+            if SOCKS[i].kind == KIND_INET { AF_INET_I32 } else { AF_UNIX }
+        },
+        None => -task::EBADF as i32,
+    }
+}
+
+/// `bind(2)` on a kernel-local Unix address.
+pub fn sock_bind_unix(fd: u32, name: &[u8]) -> i64 {
+    let idx = match slot_of(fd) { Some(i) => i, None => return -task::EBADF };
+    unix_bind_idx(idx, name)
+}
+
+/// `connect(2)` on a kernel-local Unix address.
+pub fn sock_connect_unix(fd: u32, name: &[u8]) -> i64 {
+    let idx = match slot_of(fd) { Some(i) => i, None => return -task::EBADF };
+    unix_connect_idx(idx, name)
 }
 
 /// `connect(2)` on an IPv4 address.
@@ -326,8 +890,11 @@ pub fn sock_sendto(
         Some(i) => i,
         None => return -task::EBADF,
     };
-    let netd_id = unsafe { SOCKS[idx].netd_id };
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_send_idx(idx, data, len);
+    }
+    let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
     netd_call(OP_SEND, netd_id, addr, port, flags, data, &mut out)
 }
@@ -356,10 +923,14 @@ pub fn poll_readiness(fd: u32, events: i16) -> i64 {
     const POLLIN_BIT: i16 = 0x0001; // keep in step with task::POLLIN
     const POLLOUT_BIT: i16 = 0x0004; // ...and task::POLLOUT
 
-    let netd_id = match slot_of(fd) {
-        Some(i) => unsafe { SOCKS[i].netd_id },
+    let idx = match slot_of(fd) {
+        Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_poll_idx(idx, events);
+    }
+    let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut sink = [0u8; 8];
     let ret = netd_call(OP_POLL, netd_id, 0, 0, 0, &[], &mut sink);
     if ret == -task::ENETDOWN || ret == -task::ESRCH {
@@ -391,6 +962,11 @@ pub fn sock_recv(fd: u32, buf: *mut u8, len: usize, _flags: u16) -> i64 {
         Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_recv_idx(idx, unsafe {
+            core::slice::from_raw_parts_mut(buf, len)
+        });
+    }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
     let mut out = [0u8; MAX_XFER];
@@ -433,6 +1009,13 @@ pub fn sock_recvfrom(
         Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        *out_addr = 0;
+        *out_port = 0;
+        return unix_recv_idx(idx, unsafe {
+            core::slice::from_raw_parts_mut(buf, len)
+        });
+    }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
     let mut out = [0u8; META + MAX_XFER];
@@ -466,6 +1049,9 @@ pub fn sock_shutdown(fd: u32, how: u32) -> i64 {
         Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_shutdown_idx(idx, how);
+    }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
     netd_call(OP_SHUTDOWN, netd_id, 0, 0, how as u16, &[], &mut out)
@@ -520,6 +1106,9 @@ pub fn sock_listen(fd: u32, backlog: u32) -> i64 {
         Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_listen_idx(idx, backlog);
+    }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
     netd_call(OP_LISTEN, netd_id, 0, 0, backlog as u16, &[], &mut out)
@@ -532,6 +1121,9 @@ pub fn sock_accept(fd: u32) -> i64 {
         Some(i) => i,
         None => return -task::EBADF,
     };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return unix_accept_idx(idx);
+    }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 8];
     let ret = netd_call(OP_ACCEPT, netd_id, 0, 0, 0, &[], &mut out);
@@ -539,7 +1131,7 @@ pub fn sock_accept(fd: u32) -> i64 {
         return ret;
     }
     let new_id = ret as u32;
-    let nidx = match alloc_slot(new_id) {
+    let nidx = match alloc_slot(new_id, KIND_INET) {
         Some(i) => i,
         None => {
             let mut sink = [0u8; 0];
@@ -581,6 +1173,11 @@ pub fn sock_close_inode(inode: usize) {
     // program drops the fd it was first allocated on.
     if socks[idx].refs > 1 {
         unsafe { SOCKS[idx].refs -= 1; }
+        return;
+    }
+    if socks[idx].kind != KIND_INET {
+        unix_close_idx(idx);
+        free_slot(idx);
         return;
     }
     let netd_id = socks[idx].netd_id;

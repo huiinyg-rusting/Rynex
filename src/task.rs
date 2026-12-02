@@ -1492,6 +1492,7 @@ pub fn exit_task(code: i32) {
     // a service killed by a signal leaves its mailbox and pending replies
     // pinned until reboot (netd hot-swap churn made this reproducible).
     crate::ipc::cleanup_for_task(id);
+    crate::netsock::cleanup_for_task(id);
     // A dead driver must not leave a user counter pointer behind: a later IRQ
     // on a shared line would otherwise write through a recycled address space.
     unsafe {
@@ -4498,6 +4499,7 @@ pub const ETIMEDOUT: i64 = 110;
 pub const ENOTEMPTY: i64 = 39;
 pub const EMSGSIZE: i64 = 90;
 pub const EADDRNOTAVAIL: i64 = 99;
+pub const EADDRINUSE: i64 = 98;
 pub const ESOCKTYPE: i64 = 94;
 pub const ENOPROTOOPT: i64 = 92;
 pub const EAFNOSUPPORT: i64 = 97;
@@ -6378,6 +6380,63 @@ fn sys_brk(addr: u64) -> i64 {
 ///     char        sin_zero[8];
 /// };
 /// ```
+const AF_UNIX: u16 = 1;
+const AF_INET: u16 = 2;
+const UNIX_ADDR_MAX: usize = 48;
+const SOCKADDR_UN_MAX: u32 = 110;
+
+/// Read just `sa_family`, so callers can route AF_INET vs AF_UNIX before the
+/// rest of the structure is decoded.
+fn sockaddr_family(sa: *const u8, len: u32) -> Result<u16, i64> {
+    if sa.is_null() || len < 2 {
+        return Err(-EINVAL);
+    }
+    if !user_range_valid(sa as u64, len as usize, false) {
+        return Err(-EFAULT);
+    }
+    let mut b = [0u8; 2];
+    unsafe { core::ptr::copy_nonoverlapping(sa, b.as_mut_ptr(), 2); }
+    Ok(u16::from_le_bytes(b))
+}
+
+/// Decode a Linux `struct sockaddr_un` into the kernel-local rendezvous key.
+/// Pathname addresses use bytes after `sun_family` up to the first NUL; abstract
+/// addresses (`sun_path[0] == 0`) keep their full length and are prefixed with
+/// a zero byte so they cannot collide with a filesystem-style name.
+fn parse_sockaddr_un(sa: *const u8, len: u32) -> Result<([u8; UNIX_ADDR_MAX], usize), i64> {
+    if sa.is_null() || len < 2 || len > SOCKADDR_UN_MAX {
+        return Err(-EINVAL);
+    }
+    if !user_range_valid(sa as u64, len as usize, false) {
+        return Err(-EFAULT);
+    }
+    let mut b = [0u8; SOCKADDR_UN_MAX as usize];
+    unsafe { core::ptr::copy_nonoverlapping(sa, b.as_mut_ptr(), len as usize); }
+    if u16::from_le_bytes([b[0], b[1]]) != AF_UNIX {
+        return Err(-EAFNOSUPPORT);
+    }
+    let end = len as usize;
+    let mut key = [0u8; UNIX_ADDR_MAX];
+    if end > 2 && b[2] == 0 {
+        let n = end - 2;
+        if n + 1 > UNIX_ADDR_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+        key[0] = 0;
+        key[1..n + 1].copy_from_slice(&b[2..end]);
+        return Ok((key, n + 1));
+    }
+    let mut n = 0usize;
+    while 2 + n < end && b[2 + n] != 0 {
+        n += 1;
+        if n > UNIX_ADDR_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+    }
+    key[..n].copy_from_slice(&b[2..2 + n]);
+    Ok((key, n))
+}
+
 fn parse_sockaddr_in(sa: *const u8, len: u32) -> Result<(u32, u16), i64> {
     const AF_INET: u16 = 2;
     // family + port + addr is the minimum that carries anything useful.
@@ -6401,16 +6460,32 @@ fn parse_sockaddr_in(sa: *const u8, len: u32) -> Result<(u32, u16), i64> {
 /// `connect(2)`. musl also reaches this through `sendto`/`recvfrom` with a
 /// non-null address, so the two share the decode helper.
 fn sys_connect(fd: u32, sa: *const u8, len: u32) -> i64 {
-    match parse_sockaddr_in(sa, len) {
-        Ok((addr, port)) => crate::netsock::sock_connect(fd, addr, port),
+    match sockaddr_family(sa, len) {
+        Ok(AF_UNIX) => match parse_sockaddr_un(sa, len) {
+            Ok((name, n)) => crate::netsock::sock_connect_unix(fd, &name[..n]),
+            Err(e) => e,
+        },
+        Ok(AF_INET) => match parse_sockaddr_in(sa, len) {
+            Ok((addr, port)) => crate::netsock::sock_connect(fd, addr, port),
+            Err(e) => e,
+        },
+        Ok(_) => -EAFNOSUPPORT,
         Err(e) => e,
     }
 }
 
 /// `bind(2)`.
 fn sys_bind(fd: u32, sa: *const u8, len: u32) -> i64 {
-    match parse_sockaddr_in(sa, len) {
-        Ok((addr, port)) => crate::netsock::sock_bind(fd, addr, port),
+    match sockaddr_family(sa, len) {
+        Ok(AF_UNIX) => match parse_sockaddr_un(sa, len) {
+            Ok((name, n)) => crate::netsock::sock_bind_unix(fd, &name[..n]),
+            Err(e) => e,
+        },
+        Ok(AF_INET) => match parse_sockaddr_in(sa, len) {
+            Ok((addr, port)) => crate::netsock::sock_bind(fd, addr, port),
+            Err(e) => e,
+        },
+        Ok(_) => -EAFNOSUPPORT,
         Err(e) => e,
     }
 }
@@ -6422,10 +6497,20 @@ fn sys_sendto(fd: u32, buf: *const u8, len: usize, flags: i32,
     if dest.is_null() {
         return crate::netsock::sock_send(fd, buf, len, flags as u16);
     }
-    match parse_sockaddr_in(dest, destlen) {
-        Ok((addr, port)) => {
-            crate::netsock::sock_sendto(fd, buf, len, flags as u16, addr, port)
-        }
+    match sockaddr_family(dest, destlen) {
+        // A connected AF_UNIX socket ignores the explicit destination, which
+        // is what libc's sendto(fd, ..., NULL, 0) reduces to on this path.
+        Ok(AF_UNIX) => match parse_sockaddr_un(dest, destlen) {
+            Ok(_) => crate::netsock::sock_send(fd, buf, len, flags as u16),
+            Err(e) => e,
+        },
+        Ok(AF_INET) => match parse_sockaddr_in(dest, destlen) {
+            Ok((addr, port)) => {
+                crate::netsock::sock_sendto(fd, buf, len, flags as u16, addr, port)
+            }
+            Err(e) => e,
+        },
+        Ok(_) => -EAFNOSUPPORT,
         Err(e) => e,
     }
 }
@@ -6440,6 +6525,17 @@ fn sys_recvfrom(fd: u32, buf: *mut u8, len: usize, flags: i32,
     if !buf.is_null() && !user_range_valid(buf as u64, len, true) {
         return -EFAULT;
     }
+    let family = crate::netsock::sock_family(fd);
+    if family < 0 {
+        return family as i64;
+    }
+    if family == AF_UNIX as i32 {
+        let n = crate::netsock::sock_recv(fd, buf, len, flags as u16);
+        if n >= 0 && !from.is_null() && !fromlen.is_null() {
+            write_sockaddr_un(from, fromlen);
+        }
+        return n;
+    }
     let mut saddr = 0u32;
     let mut sport = 0u16;
     let n = crate::netsock::sock_recvfrom(
@@ -6450,7 +6546,7 @@ fn sys_recvfrom(fd: u32, buf: *mut u8, len: usize, flags: i32,
         && user_range_valid(fromlen as u64, 4, true)
     {
         let mut sa = [0u8; 16];
-        sa[0] = 2; // AF_INET, little-endian u16
+        sa[0] = AF_INET as u8; // little-endian u16
         sa[1] = 0;
         sa[2..4].copy_from_slice(&sport.to_be_bytes());
         sa[4..8].copy_from_slice(&saddr.to_be_bytes());
@@ -6462,6 +6558,30 @@ fn sys_recvfrom(fd: u32, buf: *mut u8, len: usize, flags: i32,
         }
     }
     n
+}
+
+/// Fill a zeroed `struct sockaddr_un`; the kernel-local transport does not
+/// expose a peer pathname today. Keeping the family correct is enough for
+/// ordinary `recvfrom(2)` consumers that switch on `sa_family`.
+fn write_sockaddr_un(dst: *mut u8, lenp: *mut u32) -> i64 {
+    if dst.is_null() || lenp.is_null() {
+        return -EFAULT;
+    }
+    if !user_range_valid(lenp as u64, 4, true) {
+        return -EFAULT;
+    }
+    let want = unsafe { core::ptr::read_volatile(lenp) };
+    let n = core::cmp::min(want, SOCKADDR_UN_MAX);
+    if !user_range_valid(dst as u64, n as usize, true) {
+        return -EFAULT;
+    }
+    let mut sa = [0u8; SOCKADDR_UN_MAX as usize];
+    sa[0] = AF_UNIX as u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(sa.as_ptr(), dst, n as usize);
+        core::ptr::write_volatile(lenp, n);
+    }
+    0
 }
 
 /// Write an IPv4 sockaddr into a user buffer, the common tail of
@@ -6488,6 +6608,11 @@ fn write_sockaddr_in(dst: *mut u8, lenp: *mut u32, addr: u32, port: u16) -> i64 
 }
 
 fn sys_getsockname(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
+    let family = crate::netsock::sock_family(fd);
+    if family < 0 { return family as i64; }
+    if family == AF_UNIX as i32 {
+        return write_sockaddr_un(addr, lenp);
+    }
     let mut a = 0u32;
     let mut p = 0u16;
     let r = crate::netsock::sock_name(fd, false, &mut a, &mut p);
@@ -6496,6 +6621,11 @@ fn sys_getsockname(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
 }
 
 fn sys_getpeername(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
+    let family = crate::netsock::sock_family(fd);
+    if family < 0 { return family as i64; }
+    if family == AF_UNIX as i32 {
+        return write_sockaddr_un(addr, lenp);
+    }
     let mut a = 0u32;
     let mut p = 0u16;
     let r = crate::netsock::sock_name(fd, true, &mut a, &mut p);
@@ -6563,17 +6693,20 @@ fn sys_sendmsg(fd: u32, msg: *const u8, flags: i32) -> i64 {
         off += take;
     }
 
-    let dest = if name.is_null() {
-        None
-    } else {
-        match parse_sockaddr_in(name, namelen) {
-            Ok((a, p)) => Some((a, p)),
-            Err(e) => return e,
-        }
-    };
-    match dest {
-        Some((a, p)) => crate::netsock::sock_sendto(fd, flat.as_ptr(), off, flags as u16, a, p),
-        None => crate::netsock::sock_send(fd, flat.as_ptr(), off, flags as u16),
+    if name.is_null() {
+        return crate::netsock::sock_send(fd, flat.as_ptr(), off, flags as u16);
+    }
+    match sockaddr_family(name, namelen) {
+        Ok(AF_UNIX) => match parse_sockaddr_un(name, namelen) {
+            Ok(_) => crate::netsock::sock_send(fd, flat.as_ptr(), off, flags as u16),
+            Err(e) => e,
+        },
+        Ok(AF_INET) => match parse_sockaddr_in(name, namelen) {
+            Ok((a, p)) => crate::netsock::sock_sendto(fd, flat.as_ptr(), off, flags as u16, a, p),
+            Err(e) => e,
+        },
+        Ok(_) => -EAFNOSUPPORT,
+        Err(e) => e,
     }
 }
 
@@ -6611,14 +6744,39 @@ fn sys_recvmsg(fd: u32, msg: *mut u8, flags: i32) -> i64 {
     }
 
     let mut tmp = [0u8; crate::netsock::MAX_XFER];
-    let mut saddr = 0u32;
-    let mut sport = 0u16;
-    let n = crate::netsock::sock_recvfrom(
-        fd, tmp.as_mut_ptr(), total, flags as u16, &mut saddr, &mut sport,
-    );
+    let family = crate::netsock::sock_family(fd);
+    if family < 0 { return family as i64; }
+    let n = if family == AF_UNIX as i32 {
+        crate::netsock::sock_recv(fd, tmp.as_mut_ptr(), total, flags as u16)
+    } else {
+        let mut saddr = 0u32;
+        let mut sport = 0u16;
+        let n = crate::netsock::sock_recvfrom(
+            fd, tmp.as_mut_ptr(), total, flags as u16, &mut saddr, &mut sport,
+        );
+        if n > 0 && !name.is_null() && namelen >= 16
+            && user_range_valid(name as u64, 16, true)
+        {
+            let mut sa = [0u8; 16];
+            sa[0] = AF_INET as u8;
+            sa[2..4].copy_from_slice(&sport.to_be_bytes());
+            sa[4..8].copy_from_slice(&saddr.to_be_bytes());
+            unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, 16); }
+        }
+        return scatter_recvmsg(tmp.as_ptr(), n as usize, iov, iovcnt);
+    };
     if n <= 0 { return n; }
+    if family == AF_UNIX as i32 && !name.is_null() && namelen >= 2
+        && user_range_valid(name as u64, 2, true)
+    {
+        let fam = AF_UNIX.to_le_bytes();
+        unsafe { core::ptr::copy_nonoverlapping(fam.as_ptr(), name, 2); }
+    }
+    scatter_recvmsg(tmp.as_ptr(), n as usize, iov, iovcnt)
+}
 
-    let mut left = n as usize;
+fn scatter_recvmsg(src: *const u8, n: usize, iov: *mut u8, iovcnt: usize) -> i64 {
+    let mut left = n;
     let mut off = 0usize;
     for i in 0..core::cmp::min(iovcnt, 16) {
         if left == 0 { break; }
@@ -6629,18 +6787,11 @@ fn sys_recvmsg(fd: u32, msg: *mut u8, flags: i32) -> i64 {
         let l = u64::from_le_bytes(ie[8..16].try_into().unwrap()) as usize;
         let take = core::cmp::min(l, left);
         if take == 0 { continue; }
-        unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr().add(off), base, take); }
+        unsafe { core::ptr::copy_nonoverlapping(src.add(off), base, take); }
         off += take;
         left -= take;
     }
-    if !name.is_null() && namelen as usize >= 16 && user_range_valid(name as u64, 16, true) {
-        let mut sa = [0u8; 16];
-        sa[0] = 2; // AF_INET
-        sa[2..4].copy_from_slice(&sport.to_be_bytes());
-        sa[4..8].copy_from_slice(&saddr.to_be_bytes());
-        unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, 16); }
-    }
-    n
+    n as i64
 }
 
 // ── Interval timers ────────────────────────────────────────────────
