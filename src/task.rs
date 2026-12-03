@@ -2905,35 +2905,37 @@ fn pipe_wake_waiters() {
     unsafe {
         for i in 0..MAX_TASKS {
             let t = &TASKS[i];
-            if t.id == 0 || t.id == me {
+            if t.id == 0 || t.id == me || t.state != TaskState::Blocked {
                 continue;
             }
-            // Pollers record poll_fds when they block; anything else sleeping
-            // (sys_sleep, futex, pipe read) is not ours to wake.
-            if t.state != TaskState::Blocked || t.poll_fds == 0 {
-                continue;
-            }
-            // ANY open fd bound to a pipe end means the poller is watching the
-            // global pipe (only one pipe exists, both ends at MAX_INODES-1/-2).
-            // True even when the pollfd entry is the other end being polled for
-            // POLLOUT; a false wake is harmless (poll re-scans then re-blocks).
-            let tbl = crate::vfs::fd_table_for(t.id);
-            let mut has_pipe = false;
-            for fd in tbl.iter() {
-                if fd.used && pipe_idx_of(fd.inode_idx).is_some() {
-                    has_pipe = true;
-                    break;
+            let mut wake = false;
+            if t.poll_fds != 0 {
+                let tbl = crate::vfs::fd_table_for(t.id);
+                for fd in tbl.iter() {
+                    if fd.used && pipe_idx_of(fd.inode_idx).is_some() {
+                        wake = true;
+                        break;
+                    }
                 }
             }
-            if !has_pipe {
+            if !wake && t.blocked_on != 0 {
+                for p in 0..PIPE_MAX {
+                    if PIPES[p].used
+                        && t.blocked_on == &raw mut PIPES[p].buf as u64
+                    {
+                        wake = true;
+                        break;
+                    }
+                }
+            }
+            if !wake {
                 continue;
             }
             TASKS[i].state = TaskState::Ready;
+            TASKS[i].blocked_on = 0;
             if TASKS[i].wakeup_tick > now {
                 TASKS[i].wakeup_tick = now;
             }
-            // Same semantics as wakeup_expired_sleepers: resume on the live regs
-            // saved by the last context switch, not the zeroed saved_user_regs.
             let _ = TASKS[i].saved_user_regs.take();
             let prio = TASKS[i].prio;
             enqueue_task_front(TASKS[i].id, prio);
@@ -4694,6 +4696,9 @@ fn sys_read(fd: u32, buf: *mut u8, count: usize) -> i64 {
                         return written as i64;
                     }
                 }
+                if PIPES[p].nwrite == 0 {
+                    return 0;
+                }
                 let nonblock = crate::vfs::get_fd_table().map_or(false, |t| {
                     (fd as usize) < crate::vfs::MAX_FDS_PER_TASK && t[fd as usize].used
                         && t[fd as usize].flags & 0x800 != 0  // O_NONBLOCK / O_NDELAY
@@ -4701,12 +4706,9 @@ fn sys_read(fd: u32, buf: *mut u8, count: usize) -> i64 {
                 if nonblock {
                     return -EAGAIN;
                 }
-                // No data - block
+                // No data - block properly (syscall context cannot use schedule()).
                 let addr = &raw mut PIPES[p].buf as u64;
-                let idx = task_idx(current_task_id());
-                TASKS[idx].blocked_on = addr;
-                TASKS[idx].state = TaskState::Blocked;
-                schedule();
+                let _ = block_on_futex_until(addr as *const u32, 0);
             }
         }
     } else {
@@ -6929,12 +6931,15 @@ pub fn pipe_inc_refs(inode_idx: usize) {
 /// Drop one reference to a pipe end; free the slot when both ends are closed.
 /// Called by vfs::close_fd for every pipe fd closed by any task.
 pub fn pipe_close(inode_idx: usize) {
+    let mut wake = false;
     if let Some(p) = pipe_idx_of(inode_idx) {
         unsafe {
             if pipe_is_write_end(inode_idx) {
                 if PIPES[p].nwrite > 0 { PIPES[p].nwrite -= 1; }
+                wake = PIPES[p].nwrite == 0;
             } else if PIPES[p].nread > 0 {
                 PIPES[p].nread -= 1;
+                wake = PIPES[p].nread == 0;
             }
             if PIPES[p].nread == 0 && PIPES[p].nwrite == 0 {
                 PIPES[p].used = false;
@@ -6942,6 +6947,9 @@ pub fn pipe_close(inode_idx: usize) {
                 PIPES[p].wpos = 0;
             }
         }
+    }
+    if wake {
+        pipe_wake_waiters();
     }
 }
 
