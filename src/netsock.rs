@@ -686,7 +686,15 @@ fn unix_accept_idx(listener: usize) -> i64 {
     fd as i64
 }
 
-fn unix_send_idx(idx: usize, data: &[u8], _len: usize) -> i64 {
+fn fd_nonblock(fd: u32) -> bool {
+    crate::vfs::get_fd_table().map_or(false, |t| {
+        (fd as usize) < crate::vfs::MAX_FDS_PER_TASK
+            && t[fd as usize].used
+            && (t[fd as usize].flags & 0x800) != 0
+    })
+}
+
+fn unix_send_idx(idx: usize, data: &[u8], _len: usize, nonblock: bool) -> i64 {
     let u = unix_sock(idx);
     if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
         return -task::ENOTCONN;
@@ -703,6 +711,7 @@ fn unix_send_idx(idx: usize, data: &[u8], _len: usize) -> i64 {
             c.to_client.writable()
         };
         if room { break; }
+        if nonblock { return -task::EAGAIN; }
         let wake = if role == ROLE_CLIENT {
             &c.wake_client_tx as *const u32
         } else {
@@ -723,7 +732,7 @@ fn unix_send_idx(idx: usize, data: &[u8], _len: usize) -> i64 {
     n
 }
 
-fn unix_recv_idx(idx: usize, out: &mut [u8]) -> i64 {
+fn unix_recv_idx(idx: usize, out: &mut [u8], nonblock: bool) -> i64 {
     let u = unix_sock(idx);
     if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
         return -task::ENOTCONN;
@@ -740,6 +749,7 @@ fn unix_recv_idx(idx: usize, out: &mut [u8]) -> i64 {
         if ready { break; }
         let peer_closed = if role == ROLE_CLIENT { c.server_closed } else { c.client_closed };
         if peer_closed { return 0; }
+        if nonblock { return -task::EAGAIN; }
         let wake = if role == ROLE_CLIENT {
             &c.wake_client_rx as *const u32
         } else {
@@ -891,7 +901,7 @@ pub fn sock_sendto(
     };
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
     if unsafe { SOCKS[idx].kind } != KIND_INET {
-        return unix_send_idx(idx, data, len);
+        return unix_send_idx(idx, data, len, fd_nonblock(fd));
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
@@ -964,7 +974,7 @@ pub fn sock_recv(fd: u32, buf: *mut u8, len: usize, _flags: u16) -> i64 {
     if unsafe { SOCKS[idx].kind } != KIND_INET {
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        });
+        }, fd_nonblock(fd));
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
@@ -1013,7 +1023,7 @@ pub fn sock_recvfrom(
         *out_port = 0;
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        });
+        }, fd_nonblock(fd));
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
