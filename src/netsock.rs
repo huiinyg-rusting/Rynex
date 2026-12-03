@@ -97,10 +97,8 @@ const RX_INTR: u16 = 0x8000;
 // ── AF_UNIX local sockets ──────────────────────────────────────────
 //
 // These never touch netd. A bound name is a kernel-local rendezvous key; a
-// connection owns two small message queues so read(2)/write(2) keep working
-// through the ordinary socket fd path. The queues are deliberately chunked
-// rather than byte-streaming: every write is delivered as one readable unit,
-// which is what socketpair-style users of local sockets actually rely on.
+// connection owns two byte-ring queues so read(2)/write(2) behave like a
+// stream socket and can make progress on partial reads/writes.
 const AF_UNIX: i32 = 1;
 const AF_INET_I32: i32 = 2;
 const KIND_INET: u8 = 0;
@@ -111,52 +109,53 @@ const KIND_UNIX_CONN: u8 = 3;
 const UNIX_NAME_MAX: usize = 48;
 const UNIX_ENDPOINTS: usize = 8;
 const UNIX_CONNS: usize = 8;
-const UNIX_QUEUE_SLOTS: usize = 4;
-const UNIX_CHUNK: usize = 512;
+const UNIX_RING: usize = 4096;
 const UNIX_NONE: u8 = 0xff;
 const ROLE_CLIENT: u8 = 0;
 const ROLE_SERVER: u8 = 1;
 
 struct UnixQueue {
     head: usize,
-    count: usize,
-    lens: [usize; UNIX_QUEUE_SLOTS],
-    buf: [[u8; UNIX_CHUNK]; UNIX_QUEUE_SLOTS],
+    len: usize,
+    buf: [u8; UNIX_RING],
 }
 
 impl UnixQueue {
     const fn empty() -> Self {
         UnixQueue {
             head: 0,
-            count: 0,
-            lens: [0; UNIX_QUEUE_SLOTS],
-            buf: [[0; UNIX_CHUNK]; UNIX_QUEUE_SLOTS],
+            len: 0,
+            buf: [0; UNIX_RING],
         }
     }
 
     fn push(&mut self, data: &[u8]) -> usize {
-        if self.count == UNIX_QUEUE_SLOTS { return 0; }
-        let i = (self.head + self.count) % UNIX_QUEUE_SLOTS;
-        let n = core::cmp::min(data.len(), UNIX_CHUNK);
-        self.buf[i][..n].copy_from_slice(&data[..n]);
-        self.lens[i] = n;
-        self.count += 1;
+        let avail = UNIX_RING - self.len;
+        let n = core::cmp::min(data.len(), avail);
+        for i in 0..n {
+            let pos = (self.head + self.len + i) % UNIX_RING;
+            self.buf[pos] = data[i];
+        }
+        self.len += n;
         n
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
-        if self.count == 0 { return 0; }
-        let i = self.head;
-        let n = core::cmp::min(self.lens[i], out.len());
-        out[..n].copy_from_slice(&self.buf[i][..n]);
-        self.head = (i + 1) % UNIX_QUEUE_SLOTS;
-        self.count -= 1;
-        self.lens[i] = 0;
+        let n = core::cmp::min(out.len(), self.len);
+        for i in 0..n {
+            out[i] = self.buf[(self.head + i) % UNIX_RING];
+        }
+        self.head = (self.head + n) % UNIX_RING;
+        self.len -= n;
         n
     }
 
     fn readable(&self) -> bool {
-        self.count != 0
+        self.len != 0
+    }
+
+    fn writable(&self) -> bool {
+        self.len < UNIX_RING
     }
 }
 
@@ -322,9 +321,9 @@ fn unix_endpoint_remove(slot: usize) {
 }
 
 fn unix_wait(addr: *const u32) {
-    // Block until a peer wakes us. Spurious wakeups are harmless because all
-    // callers re-check their condition.
-    let _ = task::block_on_futex(addr);
+    // Block until a peer wakes us. A short timeout bounds lost-wakeup races
+    // between condition check and block; callers always re-check.
+    let _ = task::block_on_futex_timeout_ms(addr, 20);
 }
 
 #[derive(Clone, Copy)]
@@ -699,9 +698,9 @@ fn unix_send_idx(idx: usize, data: &[u8], _len: usize) -> i64 {
         let peer_closed = if role == ROLE_CLIENT { c.server_closed } else { c.client_closed };
         if peer_closed { return -task::EPIPE; }
         let room = if role == ROLE_CLIENT {
-            c.to_server.count < UNIX_QUEUE_SLOTS
+            c.to_server.writable()
         } else {
-            c.to_client.count < UNIX_QUEUE_SLOTS
+            c.to_client.writable()
         };
         if room { break; }
         let wake = if role == ROLE_CLIENT {
