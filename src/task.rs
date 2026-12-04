@@ -2426,6 +2426,7 @@ pub const SYS_rt_sigreturn: u64 = 15;
 pub const SYS_ioctl: u64 = 16;
 pub const SYS_access: u64 = 21;
 pub const SYS_pipe: u64 = 22;
+pub const SYS_pipe2: u64 = 293;
 pub const SYS_sched_yield: u64 = 24;
 pub const SYS_dup: u64 = 32;
 pub const SYS_dup2: u64 = 33;
@@ -2645,6 +2646,7 @@ pub extern "C" fn syscall_handler(
         SYS_ioctl => sys_ioctl(arg1 as u32, arg2 as u64, arg3 as u64),
         SYS_access => sys_access(arg1 as *const u8, arg2 as i32),
         SYS_pipe => sys_pipe(arg1 as *mut u32),
+        SYS_pipe2 => sys_pipe2(arg1 as *mut u32, arg2 as i32),
         SYS_dup2 => sys_dup2(arg1 as u32, arg2 as u32),
         SYS_nanosleep => sys_nanosleep(arg1 as *const u64, arg2 as *mut u64),
         SYS_arch_prctl => sys_arch_prctl(arg1 as u64, arg2 as u64),
@@ -4750,7 +4752,8 @@ fn sys_open(pathname: *const u8, flags: i32) -> i64 {
     }
     match crate::vfs::resolve_or_register(norm) {
         Some(flat_idx) => {
-            match crate::vfs::alloc_fd(flat_idx, flags) {
+            let fd_flags = if (flags & 0x80000) != 0 { flags | 0x8_0000 } else { flags }; // O_CLOEXEC
+            match crate::vfs::alloc_fd(flat_idx, fd_flags) {
                 Some(fd) => fd as i64,
                 None => -EMFILE,
             }
@@ -6018,6 +6021,14 @@ fn sys_execve(pathname: *const u8, argv: u64, _envp: u64) -> i64 {
                 TASKS[idx].brk_start = info.brk_base;
                 TASKS[idx].brk_end = info.brk_base;
                 TASKS[idx].addr_space_private = true;
+                // Close-on-exec: close fds marked FD_CLOEXEC before entering new image.
+                if let Some(table) = crate::vfs::get_fd_table() {
+                    for fd in 0..crate::vfs::MAX_FDS_PER_TASK {
+                        if table[fd].used && (table[fd].flags & 0x8_0000) != 0 {
+                            let _ = crate::vfs::close_fd(fd);
+                        }
+                    }
+                }
                 // info.pml4 is a freshly built address space (load_elf builds
                 // it from scratch) so it has no VMA records; the old address
                 // space's records are dropped with free_address_space below.
@@ -6963,8 +6974,14 @@ pub fn pipe_close(inode_idx: usize) {
     }
 }
 
-fn sys_pipe(pipefd: *mut u32) -> i64 {
+fn sys_pipe2(pipefd: *mut u32, flags: i32) -> i64 {
+    const O_CLOEXEC: i32 = 0x80000;
+    const O_NONBLOCK: i32 = 0x800;
+    let allowed = O_CLOEXEC | O_NONBLOCK;
+    if (flags & !allowed) != 0 { return -EINVAL; }
     if pipefd.is_null() { return -EFAULT; }
+    let fd_flags = if (flags & O_CLOEXEC) != 0 { O_CLOEXEC | 0x8_0000 } else { 0 }
+        | if (flags & O_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
     unsafe {
         for p in 0..PIPE_MAX {
             if PIPES[p].used { continue; }
@@ -6975,8 +6992,8 @@ fn sys_pipe(pipefd: *mut u32) -> i64 {
             PIPES[p].used = true;
             let r_inode = PIPE_INODE_BASE + p * 2;
             let w_inode = r_inode + 1;
-            match crate::vfs::alloc_fd(r_inode, 0) {
-                Some(r) => match crate::vfs::alloc_fd(w_inode, 0) {
+            match crate::vfs::alloc_fd(r_inode, fd_flags) {
+                Some(r) => match crate::vfs::alloc_fd(w_inode, fd_flags) {
                     Some(w) => {
                         core::ptr::write_volatile(pipefd, r as u32);
                         core::ptr::write_volatile(pipefd.add(1), w as u32);
@@ -6995,6 +7012,10 @@ fn sys_pipe(pipefd: *mut u32) -> i64 {
     }
 }
 
+fn sys_pipe(pipefd: *mut u32) -> i64 {
+    sys_pipe2(pipefd, 0)
+}
+
 // Override pipe read/write in the syscall handlers
 // We handle pipes in sys_read/sys_write instead
 // ── Dup2 ───────────────────────────────────────────────────────────
@@ -7010,8 +7031,10 @@ fn sys_dup2(oldfd: u32, newfd: u32) -> i64 {
         }
         if oldfd == newfd { return newfd as i64; }
         if (newfd as usize) < crate::vfs::MAX_FDS_PER_TASK {
+            let flags = table[oldfd as usize].flags & !0x8_0000; // dup2 clears FD_CLOEXEC
             table[newfd as usize] = table[oldfd as usize];
             table[newfd as usize].pos = 0;
+            table[newfd as usize].flags = flags;
             // dup adds a new reference on a pipe end and on a socket slot:
             // the program is about to close oldfd, and the socket's life is
             // now tied to newfd, not to the original entry.
@@ -7862,8 +7885,22 @@ fn sys_ioctl(fd: u32, request: u64, arg3: u64) -> i64 {
 fn sys_fcntl(fd: u32, cmd: i32, arg: u64) -> i64 {
     match cmd {
         0 => sys_dup2(fd, fd),
-        1 => 0,  // F_GETFD
-        2 => 0,  // F_SETFD
+        1 => { // F_GETFD
+            let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+            let ufd = fd as usize;
+            if ufd < crate::vfs::MAX_FDS_PER_TASK && table[ufd].used {
+                if (table[ufd].flags & 0x8_0000) != 0 { 1 } else { 0 }
+            } else { -EBADF }
+        },
+        2 => { // F_SETFD
+            let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+            let ufd = fd as usize;
+            if ufd < crate::vfs::MAX_FDS_PER_TASK && table[ufd].used {
+                if (arg as i32 & 1) != 0 { table[ufd].flags |= 0x8_0000; }
+                else { table[ufd].flags &= !0x8_0000; }
+                0
+            } else { -EBADF }
+        },
         3 => {
             // F_GETFL
             let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
@@ -7875,7 +7912,7 @@ fn sys_fcntl(fd: u32, cmd: i32, arg: u64) -> i64 {
             // F_SETFL — persist O_NONBLOCK so sys_read/sys_write can honour it.
             let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
             if (fd as usize) < crate::vfs::MAX_FDS_PER_TASK && table[fd as usize].used {
-                // Only the low 14 bits are user-settable flags (POSIX).
+                // Preserve FD_CLOEXEC bit; allow user-settable low bits.
                 table[fd as usize].flags = (table[fd as usize].flags & !0x3FFF) | (arg as i32 & 0x3FFF);
                 0
             } else { -EBADF }
@@ -7901,6 +7938,7 @@ fn sys_fcntl(fd: u32, cmd: i32, arg: u64) -> i64 {
                         }
                         table[newfd] = table[fd as usize];
                         table[newfd].pos = 0;
+                        table[newfd].flags |= 0x8_0000;
                         // dup adds another reference on a pipe end and on a
                         // socket slot alike (nc's xmove_fd is dup2+close; the
                         // close must not reach netd over the dup's head).

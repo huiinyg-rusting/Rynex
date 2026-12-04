@@ -514,7 +514,9 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
         unsafe {
             UNIX_SOCKS[idx] = UnixSock::empty();
         }
-        let fd_flags = task::FD_SOCK | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+        let fd_flags = task::FD_SOCK
+            | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 }
+            | if (ty & SOCK_CLOEXEC) != 0 { 0x8_0000 } else { 0 };
         return match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, fd_flags) {
             Some(fd) => fd as i64,
             None => {
@@ -1166,11 +1168,13 @@ pub fn sock_listen(fd: u32, backlog: u32) -> i64 {
 
 fn apply_sock_flags(fd: i64, flags: i32) {
     const SOCK_NONBLOCK: i32 = 0x800;
-    if fd < 0 || (flags & SOCK_NONBLOCK) == 0 { return; }
+    const SOCK_CLOEXEC: i32 = 0x8_0000;
+    if fd < 0 { return; }
     if let Some(t) = crate::vfs::get_fd_table() {
         let ufd = fd as usize;
         if ufd < crate::vfs::MAX_FDS_PER_TASK && t[ufd].used {
-            t[ufd].flags |= 0x800;
+            if (flags & SOCK_NONBLOCK) != 0 { t[ufd].flags |= 0x800; }
+            if (flags & SOCK_CLOEXEC) != 0 { t[ufd].flags |= 0x8_0000; }
         }
     }
 }
@@ -1231,7 +1235,9 @@ pub fn sock_accept4(fd: u32, addr: *mut u8, addrlen: *mut u32, flags: i32) -> i6
             return -task::EMFILE;
         }
     };
-    let fd_flags = task::FD_SOCK | if (flags & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+    let fd_flags = task::FD_SOCK
+        | if (flags & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 }
+        | if (flags & SOCK_CLOEXEC) != 0 { 0x8_0000 } else { 0 };
     match crate::vfs::alloc_fd(SOCK_INODE_BASE + nidx, fd_flags) {
         Some(nfd) => {
             // INET peer addr not available from netd accept reply yet; leave caller buffer untouched.
@@ -1327,7 +1333,9 @@ pub fn sock_socketpair(domain: i32, ty: i32, _proto: i32, sv: *mut u32) -> i64 {
         c.client_slot = a;
         c.server_slot = b;
     }
-    let fd_flags = task::FD_SOCK | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+    let fd_flags = task::FD_SOCK
+        | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 }
+        | if (ty & SOCK_CLOEXEC) != 0 { 0x8_0000 } else { 0 };
     let fd_a = match crate::vfs::alloc_fd(SOCK_INODE_BASE + a, fd_flags) {
         Some(fd) => fd as u32,
         None => { unsafe { UNIX_CONN_TAB[cid].used = false; } free_slot(a); free_slot(b); return -task::EMFILE; }
