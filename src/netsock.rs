@@ -508,7 +508,8 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
         unsafe {
             UNIX_SOCKS[idx] = UnixSock::empty();
         }
-        return match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, task::FD_SOCK) {
+        let fd_flags = task::FD_SOCK | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+        return match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, fd_flags) {
             Some(fd) => fd as i64,
             None => {
                 free_slot(idx);
@@ -541,7 +542,8 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
 
     // O_RDWR | O_NONBLOCK-ish: sockets take a dedicated flag word so poll can
     // tell them apart from files without re-entering the VFS.
-    match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, task::FD_SOCK) {
+    let fd_flags = task::FD_SOCK | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+    match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, fd_flags) {
         Some(fd) => fd as i64,
         None => {
             free_slot(idx);
