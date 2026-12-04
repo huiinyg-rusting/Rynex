@@ -1181,7 +1181,26 @@ pub fn sock_accept(fd: u32) -> i64 {
     sock_accept4(fd, core::ptr::null_mut(), core::ptr::null_mut(), 0)
 }
 
-pub fn sock_accept4(fd: u32, _addr: *mut u8, _addrlen: *mut u32, flags: i32) -> i64 {
+fn fill_unix_sockaddr(fd: u32, addr: *mut u8, addrlen: *mut u32) {
+    if addr.is_null() || addrlen.is_null() { return; }
+    if !task::user_range_valid(addrlen as u64, 4, true) { return; }
+    let want = unsafe { core::ptr::read_volatile(addrlen) } as usize;
+    let mut sa = [0u8; 110]; // sockaddr_un
+    sa[0] = 1; // AF_UNIX
+    let mut name = [0u8; UNIX_NAME_MAX];
+    let n = sock_unix_name(fd, true, &mut name);
+    let copy_n = core::cmp::min(n, sa.len().saturating_sub(2));
+    if copy_n > 0 { sa[2..2 + copy_n].copy_from_slice(&name[..copy_n]); }
+    let full = 2 + copy_n;
+    let out_n = core::cmp::min(want, sa.len());
+    if !task::user_range_valid(addr as u64, out_n, true) { return; }
+    unsafe {
+        core::ptr::copy_nonoverlapping(sa.as_ptr(), addr, out_n);
+        core::ptr::write_volatile(addrlen, full as u32);
+    }
+}
+
+pub fn sock_accept4(fd: u32, addr: *mut u8, addrlen: *mut u32, flags: i32) -> i64 {
     const SOCK_NONBLOCK: i32 = 0x800;
     const SOCK_CLOEXEC: i32 = 0x8_0000;
     let flags = flags & (SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1191,7 +1210,10 @@ pub fn sock_accept4(fd: u32, _addr: *mut u8, _addrlen: *mut u32, flags: i32) -> 
     };
     if unsafe { SOCKS[idx].kind } != KIND_INET {
         let r = unix_accept_idx(idx, fd_nonblock(fd) || (flags & SOCK_NONBLOCK) != 0);
-        apply_sock_flags(r, flags);
+        if r >= 0 {
+            fill_unix_sockaddr(r as u32, addr, addrlen);
+            apply_sock_flags(r, flags);
+        }
         return r;
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
@@ -1211,7 +1233,11 @@ pub fn sock_accept4(fd: u32, _addr: *mut u8, _addrlen: *mut u32, flags: i32) -> 
     };
     let fd_flags = task::FD_SOCK | if (flags & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
     match crate::vfs::alloc_fd(SOCK_INODE_BASE + nidx, fd_flags) {
-        Some(nfd) => nfd as i64,
+        Some(nfd) => {
+            // INET peer addr not available from netd accept reply yet; leave caller buffer untouched.
+            let _ = (addr, addrlen);
+            nfd as i64
+        }
         None => {
             free_slot(nidx);
             let mut sink = [0u8; 0];
