@@ -884,6 +884,8 @@ pub fn sock_connect(fd: u32, addr: u32, port: u16) -> i64 {
 
 /// `sendto(2)`. `addr == 0` means "the connected peer"; otherwise the address
 /// is the datagram/raw destination (netd decides from the socket type).
+const MSG_DONTWAIT: u16 = 0x40;
+
 pub fn sock_sendto(
     fd: u32,
     buf: *const u8,
@@ -904,7 +906,7 @@ pub fn sock_sendto(
     };
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
     if unsafe { SOCKS[idx].kind } != KIND_INET {
-        return unix_send_idx(idx, data, len, fd_nonblock(fd));
+        return unix_send_idx(idx, data, len, fd_nonblock(fd) || (flags & MSG_DONTWAIT) != 0);
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
@@ -977,7 +979,7 @@ pub fn sock_recv(fd: u32, buf: *mut u8, len: usize, _flags: u16) -> i64 {
     if unsafe { SOCKS[idx].kind } != KIND_INET {
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        }, fd_nonblock(fd));
+        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0);
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
@@ -1026,7 +1028,7 @@ pub fn sock_recvfrom(
         *out_port = 0;
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        }, fd_nonblock(fd));
+        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0);
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
