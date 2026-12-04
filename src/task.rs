@@ -2449,6 +2449,8 @@ pub const SYS_getsockname: u64 = 51;
 pub const SYS_getpeername: u64 = 52;
 pub const SYS_setsockopt: u64 = 54;
 pub const SYS_getsockopt: u64 = 55;
+pub const SYS_socketpair: u64 = 53;
+pub const SYS_accept4: u64 = 288;
 pub const SYS_alarm: u64 = 37;
 pub const SYS_setitimer: u64 = 38;
 
@@ -2614,6 +2616,8 @@ pub extern "C" fn syscall_handler(
         SYS_socket => crate::netsock::sock_socket(arg1 as i32, arg2 as i32, arg3 as i32),
         SYS_connect => sys_connect(arg1 as u32, arg2 as *const u8, arg3 as u32),
         SYS_accept => crate::netsock::sock_accept(arg1 as u32),
+        SYS_accept4 => crate::netsock::sock_accept4(arg1 as u32, arg2 as *mut u8, arg3 as *mut u32, arg4 as i32),
+        SYS_socketpair => crate::netsock::sock_socketpair(arg1 as i32, arg2 as i32, arg3 as i32, arg4 as *mut u32),
         SYS_sendto => sys_sendto(arg1 as u32, arg2 as *const u8, arg3 as usize, arg4 as i32,
                                   arg5 as *const u8, arg6 as u32),
         SYS_recvfrom => sys_recvfrom(arg1 as u32, arg2 as *mut u8, arg3 as usize, arg4 as i32,
@@ -6534,7 +6538,7 @@ fn sys_recvfrom(fd: u32, buf: *mut u8, len: usize, flags: i32,
     if family == AF_UNIX as i32 {
         let n = crate::netsock::sock_recv(fd, buf, len, flags as u16);
         if n >= 0 && !from.is_null() && !fromlen.is_null() {
-            write_sockaddr_un(from, fromlen);
+            write_sockaddr_un(fd, true, from, fromlen);
         }
         return n;
     }
@@ -6562,26 +6566,32 @@ fn sys_recvfrom(fd: u32, buf: *mut u8, len: usize, flags: i32,
     n
 }
 
-/// Fill a zeroed `struct sockaddr_un`; the kernel-local transport does not
-/// expose a peer pathname today. Keeping the family correct is enough for
-/// ordinary `recvfrom(2)` consumers that switch on `sa_family`.
-fn write_sockaddr_un(dst: *mut u8, lenp: *mut u32) -> i64 {
+/// Fill `struct sockaddr_un` with the socket's bound or peer name.
+fn write_sockaddr_un(fd: u32, peer: bool, dst: *mut u8, lenp: *mut u32) -> i64 {
     if dst.is_null() || lenp.is_null() {
         return -EFAULT;
     }
     if !user_range_valid(lenp as u64, 4, true) {
         return -EFAULT;
     }
-    let want = unsafe { core::ptr::read_volatile(lenp) };
-    let n = core::cmp::min(want, SOCKADDR_UN_MAX);
-    if !user_range_valid(dst as u64, n as usize, true) {
-        return -EFAULT;
-    }
+    let want = unsafe { core::ptr::read_volatile(lenp) } as usize;
     let mut sa = [0u8; SOCKADDR_UN_MAX as usize];
     sa[0] = AF_UNIX as u8;
+    sa[1] = 0;
+    let mut name = [0u8; 48];
+    let n = crate::netsock::sock_unix_name(fd, peer, &mut name);
+    let copy_n = core::cmp::min(n, sa.len().saturating_sub(2));
+    if copy_n > 0 {
+        sa[2..2 + copy_n].copy_from_slice(&name[..copy_n]);
+    }
+    let full = 2 + copy_n;
+    let out_n = core::cmp::min(want, SOCKADDR_UN_MAX as usize);
+    if !user_range_valid(dst as u64, out_n, true) {
+        return -EFAULT;
+    }
     unsafe {
-        core::ptr::copy_nonoverlapping(sa.as_ptr(), dst, n as usize);
-        core::ptr::write_volatile(lenp, n);
+        core::ptr::copy_nonoverlapping(sa.as_ptr(), dst, out_n);
+        core::ptr::write_volatile(lenp, full as u32);
     }
     0
 }
@@ -6613,7 +6623,7 @@ fn sys_getsockname(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
     let family = crate::netsock::sock_family(fd);
     if family < 0 { return family as i64; }
     if family == AF_UNIX as i32 {
-        return write_sockaddr_un(addr, lenp);
+        return write_sockaddr_un(fd, false, addr, lenp);
     }
     let mut a = 0u32;
     let mut p = 0u16;
@@ -6626,7 +6636,7 @@ fn sys_getpeername(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
     let family = crate::netsock::sock_family(fd);
     if family < 0 { return family as i64; }
     if family == AF_UNIX as i32 {
-        return write_sockaddr_un(addr, lenp);
+        return write_sockaddr_un(fd, true, addr, lenp);
     }
     let mut a = 0u32;
     let mut p = 0u16;
