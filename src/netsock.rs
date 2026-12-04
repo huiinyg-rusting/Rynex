@@ -646,13 +646,14 @@ fn unix_connect_idx(idx: usize, name: &[u8]) -> i64 {
     0
 }
 
-fn unix_accept_idx(listener: usize) -> i64 {
+fn unix_accept_idx(listener: usize, nonblock: bool) -> i64 {
     if unix_sock(listener).kind != KIND_UNIX_LISTEN {
         return -task::EINVAL;
     }
     loop {
         let wake = &unix_sock(listener).wake_accept as *const u32;
         if unix_sock(listener).pending_count != 0 { break; }
+        if nonblock { return -task::EAGAIN; }
         unix_wait(wake);
     }
     let nidx = match alloc_slot(0, KIND_UNIX_CONN) {
@@ -1131,7 +1132,7 @@ pub fn sock_accept(fd: u32) -> i64 {
         None => return -task::EBADF,
     };
     if unsafe { SOCKS[idx].kind } != KIND_INET {
-        return unix_accept_idx(idx);
+        return unix_accept_idx(idx, fd_nonblock(fd));
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 8];
