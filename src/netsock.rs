@@ -498,7 +498,10 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
     // the facade, so accept them and keep the base type for dispatch.
     const SOCK_NONBLOCK: i32 = 0x800;
     const SOCK_CLOEXEC: i32 = 0x8_0000;
-    let base_ty = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0 {
+        return -task::EINVAL;
+    }
+    let base_ty = ty & 0xf;
     if base_ty != SOCK_STREAM && base_ty != SOCK_DGRAM && base_ty != SOCK_RAW {
         return -task::ESOCKTYPE;
     }
@@ -550,7 +553,9 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
 
     // O_RDWR | O_NONBLOCK-ish: sockets take a dedicated flag word so poll can
     // tell them apart from files without re-entering the VFS.
-    let fd_flags = task::FD_SOCK | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 };
+    let fd_flags = task::FD_SOCK
+        | if (ty & SOCK_NONBLOCK) != 0 { 0x800 } else { 0 }
+        | if (ty & SOCK_CLOEXEC) != 0 { 0x8_0000 } else { 0 };
     match crate::vfs::alloc_fd(SOCK_INODE_BASE + idx, fd_flags) {
         Some(fd) => fd as i64,
         None => {
@@ -838,8 +843,17 @@ fn unix_shutdown_idx(idx: usize, how: u32) -> i64 {
         return -task::ENOTCONN;
     }
     let c = unix_conn(u.conn);
-    if how == 0 { return 0; } // SHUT_RD: no in-flight data is discarded.
-    if u.role == ROLE_CLIENT { c.client_closed = true; } else { c.server_closed = true; }
+    match how {
+        0 => { /* SHUT_RD: stop receiving conceptually; keep data path simple. */ }
+        1 => { // SHUT_WR
+            if u.role == ROLE_CLIENT { c.client_closed = true; } else { c.server_closed = true; }
+        }
+        2 => { // SHUT_RDWR
+            c.client_closed = true;
+            c.server_closed = true;
+        }
+        _ => return -task::EINVAL,
+    }
     c.wake_all();
     0
 }
@@ -1207,13 +1221,16 @@ fn fill_unix_sockaddr(fd: u32, addr: *mut u8, addrlen: *mut u32) {
 pub fn sock_accept4(fd: u32, addr: *mut u8, addrlen: *mut u32, flags: i32) -> i64 {
     const SOCK_NONBLOCK: i32 = 0x800;
     const SOCK_CLOEXEC: i32 = 0x8_0000;
-    let flags = flags & (SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0 {
+        return -task::EINVAL;
+    }
     let idx = match slot_of(fd) {
         Some(i) => i,
         None => return -task::EBADF,
     };
     if unsafe { SOCKS[idx].kind } != KIND_INET {
-        let r = unix_accept_idx(idx, fd_nonblock(fd) || (flags & SOCK_NONBLOCK) != 0);
+        // Linux: blocking depends on the listening socket; SOCK_NONBLOCK affects only the new fd.
+        let r = unix_accept_idx(idx, fd_nonblock(fd));
         if r >= 0 {
             fill_unix_sockaddr(r as u32, addr, addrlen);
             apply_sock_flags(r, flags);
@@ -1308,7 +1325,10 @@ pub fn sock_socketpair(domain: i32, ty: i32, _proto: i32, sv: *mut u32) -> i64 {
     const SOCK_STREAM: i32 = 1;
     const SOCK_NONBLOCK: i32 = 0x800;
     const SOCK_CLOEXEC: i32 = 0x8_0000;
-    let base_ty = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0 {
+        return -task::EINVAL;
+    }
+    let base_ty = ty & 0xf;
     if domain != AF_UNIX || base_ty != SOCK_STREAM {
         return -task::ESOCKTYPE;
     }

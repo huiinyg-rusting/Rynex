@@ -2680,7 +2680,7 @@ SYS_gettimeofday => sys_gettimeofday(arg1 as *mut u64, arg2 as *mut u64),
         SYS_readlink => sys_readlink(arg1 as *const u8, arg2 as *mut u8, arg3 as usize),
         SYS_clone => sys_clone(arg1 as u64, arg2 as u64, arg3 as *mut u64, arg4 as *mut u64, arg5 as u64, arg6),
         SYS_vfork => sys_fork(), // vfork → fork
-        SYS_dup => sys_dup2(arg1 as u32, arg1 as u32), // dup → dup2(fd, fd)
+        SYS_dup => sys_dup(arg1 as u32),
         SYS_fchdir => sys_chdir_from_fd(arg1 as u32),
         SYS_poll => sys_poll(arg1 as u64, arg2 as u64, arg3 as i32),
         SYS_lseek => sys_lseek(arg1 as u32, arg2 as i64, arg3 as i32),
@@ -4508,6 +4508,7 @@ pub const ENOTEMPTY: i64 = 39;
 pub const EMSGSIZE: i64 = 90;
 pub const EADDRNOTAVAIL: i64 = 99;
 pub const EADDRINUSE: i64 = 98;
+pub const ENOTSOCK: i64 = 88;
 pub const ESOCKTYPE: i64 = 94;
 pub const ENOPROTOOPT: i64 = 92;
 pub const EAFNOSUPPORT: i64 = 97;
@@ -6659,17 +6660,58 @@ fn sys_getpeername(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
 /// `setsockopt(2)`. The stack has no tunable options a program depends on for
 /// correctness (busybox ping sets SO_RCVBUF/IP_TTL and ignores failures), so
 /// accept and ignore rather than failing the whole program.
-fn sys_setsockopt(_fd: u32, _level: i32, _optname: i32,
-                  _optval: *const u8, _optlen: u32) -> i64 {
+fn sys_setsockopt(fd: u32, _level: i32, _optname: i32,
+                  optval: *const u8, optlen: u32) -> i64 {
+    let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+    let ufd = fd as usize;
+    if ufd >= crate::vfs::MAX_FDS_PER_TASK || !table[ufd].used { return -EBADF; }
+    if crate::netsock::sock_family(fd) < 0 { return -ENOTSOCK; }
+    if optlen > 0 && (optval.is_null() || !user_range_valid(optval as u64, optlen as usize, false)) {
+        return -EFAULT;
+    }
     0
 }
 
-fn sys_getsockopt(_fd: u32, _level: i32, _optname: i32,
-                  _optval: *mut u8, optlen: *mut u32) -> i64 {
-    if !optlen.is_null() && user_range_valid(optlen as u64, 4, true) {
-        unsafe { core::ptr::write_volatile(optlen, 0); }
+fn sys_getsockopt(fd: u32, level: i32, optname: i32,
+                  optval: *mut u8, optlen: *mut u32) -> i64 {
+    if optlen.is_null() { return -EFAULT; }
+    if !user_range_valid(optlen as u64, 4, true) { return -EFAULT; }
+    let want = unsafe { core::ptr::read_volatile(optlen) } as usize;
+    if want > 0 && (optval.is_null() || !user_range_valid(optval as u64, want, true)) {
+        return -EFAULT;
     }
-    -ENOPROTOOPT
+    // Linux: EBADF for bad fd, ENOTSOCK for non-socket fd.
+    let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+    let ufd = fd as usize;
+    if ufd >= crate::vfs::MAX_FDS_PER_TASK || !table[ufd].used { return -EBADF; }
+    let fam = crate::netsock::sock_family(fd);
+    if fam < 0 { return -ENOTSOCK; }
+
+    let mut val: i32 = 0;
+    // Minimal Linux-compatible answers for common libc probes.
+    match (level, optname) {
+        (1, 3) => { // SOL_SOCKET, SO_TYPE
+            // Local AF_UNIX sockets are stream-only; INET facade currently exposes stream semantics.
+            val = 1; // SOCK_STREAM
+        }
+        (1, 4) => { val = 0; } // SO_ERROR
+        (1, 7) => { val = 65536; } // SO_SNDBUF
+        (1, 8) => { val = 65536; } // SO_RCVBUF
+        (1, 2) => { val = 0; } // SO_REUSEADDR
+        (1, 9) => { val = 0; } // SO_KEEPALIVE
+        (6, 1) => { val = 0; } // TCP_NODELAY
+        _ => {
+            val = 0;
+        }
+    }
+    let n = core::cmp::min(want, 4);
+    if n > 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping((&val as *const i32) as *const u8, optval, n);
+            core::ptr::write_volatile(optlen, n as u32);
+        }
+    }
+    0
 }
 
 // ── sendmsg(2) / recvmsg(2) ────────────────────────────────────────
@@ -6786,7 +6828,7 @@ fn sys_recvmsg(fd: u32, msg: *mut u8, flags: i32) -> i64 {
             sa[4..8].copy_from_slice(&saddr.to_be_bytes());
             unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, 16); }
         }
-        return scatter_recvmsg(tmp.as_ptr(), n as usize, iov, iovcnt);
+        n
     };
     if n <= 0 { return n; }
     if family == AF_UNIX as i32 && !name.is_null() && namelen >= 2
@@ -7020,29 +7062,57 @@ fn sys_pipe(pipefd: *mut u32) -> i64 {
 // We handle pipes in sys_read/sys_write instead
 // ── Dup2 ───────────────────────────────────────────────────────────
 
-fn sys_dup2(oldfd: u32, newfd: u32) -> i64 {
-    let table = match crate::vfs::get_fd_table() {
-        Some(t) => t,
-        None => return -EBADF,
+fn sys_dup3(oldfd: u32, newfd: u32, flags: i32) -> i64 {
+    const O_CLOEXEC: i32 = 0x80000;
+    if (flags & !O_CLOEXEC) != 0 { return -EINVAL; }
+    if oldfd == newfd { return -EINVAL; }
+    let ofd = oldfd as usize;
+    let nfd = newfd as usize;
+    if ofd >= crate::vfs::MAX_FDS_PER_TASK || nfd >= crate::vfs::MAX_FDS_PER_TASK { return -EBADF; }
+    let (old_entry, new_used) = {
+        let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+        if !table[ofd].used { return -EBADF; }
+        (table[ofd], table[nfd].used)
     };
-    {
-        if (oldfd as usize) >= crate::vfs::MAX_FDS_PER_TASK || !table[oldfd as usize].used {
-            return -EBADF;
-        }
-        if oldfd == newfd { return newfd as i64; }
-        if (newfd as usize) < crate::vfs::MAX_FDS_PER_TASK {
-            let flags = table[oldfd as usize].flags & !0x8_0000; // dup2 clears FD_CLOEXEC
-            table[newfd as usize] = table[oldfd as usize];
-            table[newfd as usize].pos = 0;
-            table[newfd as usize].flags = flags;
-            // dup adds a new reference on a pipe end and on a socket slot:
-            // the program is about to close oldfd, and the socket's life is
-            // now tied to newfd, not to the original entry.
-            pipe_inc_refs(table[newfd as usize].inode_idx);
-            crate::netsock::sock_inc_refs(table[newfd as usize].inode_idx);
-        }
-        newfd as i64
+    if new_used { let _ = crate::vfs::close_fd(nfd); }
+    let mut f = old_entry.flags & !0x8_0000;
+    if (flags & O_CLOEXEC) != 0 { f |= 0x8_0000; }
+    let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+    if !table[ofd].used { return -EBADF; }
+    table[nfd] = old_entry;
+    table[nfd].pos = 0;
+    table[nfd].flags = f;
+    let inode = table[nfd].inode_idx;
+    pipe_inc_refs(inode);
+    crate::netsock::sock_inc_refs(inode);
+    newfd as i64
+}
+
+fn sys_dup2(oldfd: u32, newfd: u32) -> i64 {
+    if oldfd == newfd {
+        let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+        let ofd = oldfd as usize;
+        if ofd >= crate::vfs::MAX_FDS_PER_TASK || !table[ofd].used { return -EBADF; }
+        return newfd as i64;
     }
+    sys_dup3(oldfd, newfd, 0)
+}
+
+fn sys_dup(oldfd: u32) -> i64 {
+    let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+    let ofd = oldfd as usize;
+    if ofd >= crate::vfs::MAX_FDS_PER_TASK || !table[ofd].used { return -EBADF; }
+    for newfd in 0..crate::vfs::MAX_FDS_PER_TASK {
+        if !table[newfd].used {
+            table[newfd] = table[ofd];
+            table[newfd].pos = 0;
+            table[newfd].flags &= !0x8_0000;
+            pipe_inc_refs(table[newfd].inode_idx);
+            crate::netsock::sock_inc_refs(table[newfd].inode_idx);
+            return newfd as i64;
+        }
+    }
+    -EMFILE
 }
 
 // ── Nanosleep ──────────────────────────────────────────────────────
@@ -7884,7 +7954,6 @@ fn sys_ioctl(fd: u32, request: u64, arg3: u64) -> i64 {
 
 fn sys_fcntl(fd: u32, cmd: i32, arg: u64) -> i64 {
     match cmd {
-        0 => sys_dup2(fd, fd),
         1 => { // F_GETFD
             let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
             let ufd = fd as usize;
@@ -7923,28 +7992,37 @@ fn sys_fcntl(fd: u32, cmd: i32, arg: u64) -> i64 {
         5 => 0,
         6 => 0,
         7 => 0,
-        1030 => { // F_DUPFD_CLOEXEC
-            // Find lowest available fd >= arg
-            let table = match crate::vfs::get_fd_table() {
-                Some(t) => t,
-                None => return -EBADF,
-            };
+        0 => { // F_DUPFD
+            let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
             let start_fd = arg as usize;
+            if start_fd >= crate::vfs::MAX_FDS_PER_TASK { return -EINVAL; }
+            let ofd = fd as usize;
+            if ofd >= crate::vfs::MAX_FDS_PER_TASK || !table[ofd].used { return -EBADF; }
             for newfd in start_fd..crate::vfs::MAX_FDS_PER_TASK {
                 if !table[newfd].used {
-                    {
-                        if (fd as usize) >= crate::vfs::MAX_FDS_PER_TASK || !table[fd as usize].used {
-                            return -EBADF;
-                        }
-                        table[newfd] = table[fd as usize];
-                        table[newfd].pos = 0;
-                        table[newfd].flags |= 0x8_0000;
-                        // dup adds another reference on a pipe end and on a
-                        // socket slot alike (nc's xmove_fd is dup2+close; the
-                        // close must not reach netd over the dup's head).
-                        pipe_inc_refs(table[newfd].inode_idx);
-                        crate::netsock::sock_inc_refs(table[newfd].inode_idx);
-                    }
+                    table[newfd] = table[ofd];
+                    table[newfd].pos = 0;
+                    table[newfd].flags &= !0x8_0000;
+                    pipe_inc_refs(table[newfd].inode_idx);
+                    crate::netsock::sock_inc_refs(table[newfd].inode_idx);
+                    return newfd as i64;
+                }
+            }
+            -EMFILE
+        }
+        1030 => { // F_DUPFD_CLOEXEC
+            let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
+            let start_fd = arg as usize;
+            if start_fd >= crate::vfs::MAX_FDS_PER_TASK { return -EINVAL; }
+            let ofd = fd as usize;
+            if ofd >= crate::vfs::MAX_FDS_PER_TASK || !table[ofd].used { return -EBADF; }
+            for newfd in start_fd..crate::vfs::MAX_FDS_PER_TASK {
+                if !table[newfd].used {
+                    table[newfd] = table[ofd];
+                    table[newfd].pos = 0;
+                    table[newfd].flags |= 0x8_0000;
+                    pipe_inc_refs(table[newfd].inode_idx);
+                    crate::netsock::sock_inc_refs(table[newfd].inode_idx);
                     return newfd as i64;
                 }
             }
