@@ -57,6 +57,8 @@ const OP_POLL: u8 = 10;
 const OP_RECVFROM: u8 = 11;
 const OP_CANCEL: u8 = 12;
 const OP_NAME: u8 = 13;
+const OP_SETOPT: u8 = 14;
+const OP_SOERROR: u8 = 15;
 
 /// Request header, little-endian, packed:
 ///
@@ -93,6 +95,10 @@ const META: usize = 8;
 /// and answer EINTR. Without it, `ping` would never regain control to send its
 /// next request (the alarm handler can only run at a syscall boundary).
 const RX_INTR: u16 = 0x8000;
+/// Nonblocking recv/recvfrom: return EAGAIN instead of parking when no data.
+const RX_DONTWAIT: u16 = 0x4000;
+/// Peek: return queued data without consuming it.
+const RX_PEEK: u16 = 0x2000;
 
 // ── AF_UNIX local sockets ──────────────────────────────────────────
 //
@@ -141,12 +147,17 @@ impl UnixQueue {
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
+        let n = self.peek(out);
+        self.head = (self.head + n) % UNIX_RING;
+        self.len -= n;
+        n
+    }
+
+    fn peek(&self, out: &mut [u8]) -> usize {
         let n = core::cmp::min(out.len(), self.len);
         for i in 0..n {
             out[i] = self.buf[(self.head + i) % UNIX_RING];
         }
-        self.head = (self.head + n) % UNIX_RING;
-        self.len -= n;
         n
     }
 
@@ -348,11 +359,25 @@ struct SockSlot {
     refs: u32,
     /// Dispatch tag: INET goes to netd, UNIX kinds stay in this module.
     kind: u8,
+    /// SO_REUSEADDR as observed by getsockopt; netd keeps the authoritative
+    /// copy for bind(2) decisions.
+    reuse: bool,
+    /// Base SOCK_* type, so getsockopt(SO_TYPE) tells the truth (a UDP
+    /// socket is not SOCK_STREAM).
+    stype: u8,
+    /// AF_INET/AF_UNIX, for getsockopt(SO_DOMAIN).
+    domain: u8,
+    /// listen(2) succeeded and no accept/connect has turned this handle into
+    /// a connection. getsockopt(SO_ACCEPTCONN) reports it.
+    listening: bool,
 }
 
 impl SockSlot {
     const fn empty() -> Self {
-        SockSlot { used: false, netd_id: 0, refs: 0, kind: KIND_INET }
+        SockSlot {
+            used: false, netd_id: 0, refs: 0, kind: KIND_INET, reuse: false,
+            stype: 1, domain: 2, listening: false,
+        }
     }
 }
 
@@ -374,7 +399,7 @@ fn slot_of(fd: u32) -> Option<usize> {
     if s.used { Some(idx) } else { None }
 }
 
-fn alloc_slot(netd_id: u32, kind: u8) -> Option<usize> {
+fn alloc_slot(netd_id: u32, kind: u8, stype: u8, domain: u8) -> Option<usize> {
     let socks = unsafe { &mut SOCKS };
     for (i, s) in socks.iter_mut().enumerate() {
         if !s.used {
@@ -382,6 +407,10 @@ fn alloc_slot(netd_id: u32, kind: u8) -> Option<usize> {
             s.netd_id = netd_id;
             s.refs = 1;
             s.kind = kind;
+            s.reuse = false;
+            s.stype = stype;
+            s.domain = domain;
+            s.listening = false;
             return Some(i);
         }
     }
@@ -393,6 +422,9 @@ fn free_slot(idx: usize) {
     s.used = false;
     s.netd_id = 0;
     s.kind = KIND_INET;
+    s.stype = 1;
+    s.domain = 2;
+    s.listening = false;
 }
 
 /// Cache of netd's IPC port. netd may not be up when the first syscall
@@ -475,9 +507,12 @@ fn netd_call(
     let mut ret = [0u8; 8];
     ret.copy_from_slice(&rep[..8]);
     let ret = i64::from_le_bytes(ret);
-    if ret > 0 {
-        let take = core::cmp::min(ret as usize, out.len());
-        let avail = core::cmp::min(got as usize - REP_HDR, take);
+    if ret > 0 && (got as usize) > REP_HDR {
+        // The payload length is what the service actually replied with, not
+        // `ret`: OP_ACCEPT answers with a socket id in `ret` and an 8-byte
+        // peer address in the payload, so keying the copy off `ret` truncated
+        // the sockaddr_in.
+        let avail = core::cmp::min(got as usize - REP_HDR, out.len());
         out[..avail].copy_from_slice(&rep[REP_HDR..REP_HDR + avail]);
     }
     ret
@@ -510,7 +545,7 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
         if base_ty != SOCK_STREAM {
             return -task::ESOCKTYPE;
         }
-        let idx = match alloc_slot(0, KIND_UNIX) {
+        let idx = match alloc_slot(0, KIND_UNIX, SOCK_STREAM as u8, AF_UNIX as u8) {
             Some(i) => i,
             None => return -task::EMFILE,
         };
@@ -541,7 +576,7 @@ pub fn sock_socket(domain: i32, ty: i32, proto: i32) -> i64 {
     }
     let netd_id = ret as u32;
 
-    let idx = match alloc_slot(netd_id, KIND_INET) {
+    let idx = match alloc_slot(netd_id, KIND_INET, base_ty as u8, AF_INET as u8) {
         Some(i) => i,
         None => {
             // Roll back netd's slot so the two tables cannot drift apart.
@@ -682,7 +717,7 @@ fn unix_accept_idx(listener: usize, nonblock: bool) -> i64 {
         if nonblock { return -task::EAGAIN; }
         unix_wait(wake);
     }
-    let nidx = match alloc_slot(0, KIND_UNIX_CONN) {
+    let nidx = match alloc_slot(0, KIND_UNIX_CONN, 1, 1) {
         Some(i) => i,
         None => return -task::EMFILE,
     };
@@ -769,7 +804,7 @@ fn unix_send_idx(idx: usize, data: &[u8], _len: usize, nonblock: bool) -> i64 {
     n
 }
 
-fn unix_recv_idx(idx: usize, out: &mut [u8], nonblock: bool) -> i64 {
+fn unix_recv_idx(idx: usize, out: &mut [u8], nonblock: bool, peek: bool) -> i64 {
     let u = unix_sock(idx);
     if u.kind != KIND_UNIX_CONN || u.conn >= UNIX_CONNS {
         return -task::ENOTCONN;
@@ -800,8 +835,8 @@ fn unix_recv_idx(idx: usize, out: &mut [u8], nonblock: bool) -> i64 {
     } else {
         (&mut c.to_server, &c.wake_client_tx as *const u32)
     };
-    let n = q.pop(out) as i64;
-    if n > 0 {
+    let n = if peek { q.peek(out) } else { q.pop(out) } as i64;
+    if n > 0 && !peek {
         task::futex_wake(tx_wake, 1);
     }
     n
@@ -810,6 +845,7 @@ fn unix_recv_idx(idx: usize, out: &mut [u8], nonblock: bool) -> i64 {
 fn unix_poll_idx(idx: usize, events: i16) -> i64 {
     const POLLIN_BIT: i16 = 0x0001;
     const POLLOUT_BIT: i16 = 0x0004;
+    const POLLHUP_BIT: i16 = 0x0010;
     let u = unix_sock(idx);
     match u.kind {
         KIND_UNIX_LISTEN => {
@@ -823,14 +859,20 @@ fn unix_poll_idx(idx: usize, events: i16) -> i64 {
         KIND_UNIX_CONN if u.conn < UNIX_CONNS => {
             let c = unix_conn(u.conn);
             let role = u.role;
-            let readable = if role == ROLE_CLIENT {
-                c.to_client.readable() || c.server_closed
+            let (readable, peer_closed, self_closed) = if role == ROLE_CLIENT {
+                (c.to_client.readable() || c.server_closed, c.server_closed, c.client_closed)
             } else {
-                c.to_server.readable() || c.client_closed
+                (c.to_server.readable() || c.client_closed, c.client_closed, c.server_closed)
             };
             let mut out = 0i64;
             if events & POLLIN_BIT != 0 && readable { out |= POLLIN_BIT as i64; }
             if events & POLLOUT_BIT != 0 { out |= POLLOUT_BIT as i64; }
+            // Both directions closed => HUP is visible (Linux reports it even
+            // when not requested). Peer close alone is reported as readable
+            // EOF; full HUP waits for local shutdown/close state too.
+            if peer_closed && self_closed {
+                out |= POLLHUP_BIT as i64;
+            }
             out
         }
         _ => if events & POLLOUT_BIT != 0 { POLLOUT_BIT as i64 } else { 0 },
@@ -914,7 +956,9 @@ pub fn sock_connect_unix(fd: u32, name: &[u8]) -> i64 {
     unix_connect_idx(idx, name)
 }
 
-/// `connect(2)` on an IPv4 address.
+/// `connect(2)` on an IPv4 address. A non-blocking fd makes netd answer
+/// `EINPROGRESS` at once; completion is then observed through `poll(2)`
+/// writability and `getsockopt(SO_ERROR)`.
 pub fn sock_connect(fd: u32, addr: u32, port: u16) -> i64 {
     let idx = match slot_of(fd) {
         Some(i) => i,
@@ -922,12 +966,59 @@ pub fn sock_connect(fd: u32, addr: u32, port: u16) -> i64 {
     };
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
-    netd_call(OP_CONNECT, netd_id, addr, port, 0, &[], &mut out)
+    let flags = if fd_nonblock(fd) { 1 } else { 0 };
+    netd_call(OP_CONNECT, netd_id, addr, port, flags, &[], &mut out)
+}
+
+/// Remember `SO_REUSEADDR` for `getsockopt`, and forward it to netd so
+/// `bind(2)` can reuse a port left in TIME_WAIT.
+pub fn sock_set_reuse(fd: u32, on: bool) {
+    let idx = match slot_of(fd) { Some(i) => i, None => return };
+    unsafe { SOCKS[idx].reuse = on; }
+    if unsafe { SOCKS[idx].kind } == KIND_INET {
+        let netd_id = unsafe { SOCKS[idx].netd_id };
+        let mut out = [0u8; 0];
+        let val = if on { 1u32 } else { 0 };
+        // flags carries the option name (SO_REUSEADDR == 2, SOL_SOCKET).
+        netd_call(OP_SETOPT, netd_id, val, 0, 2, &[], &mut out);
+    }
+}
+
+/// `SO_TYPE` / `SO_DOMAIN` for a live socket, or `None` when netd/UNIX state
+/// no longer knows the fd.
+pub fn sock_type_domain(fd: u32) -> Option<(u8, u8)> {
+    let i = slot_of(fd)?;
+    Some(unsafe { (SOCKS[i].stype, SOCKS[i].domain) })
+}
+
+/// Read back the cached `SO_REUSEADDR` value.
+pub fn sock_reuse(fd: u32) -> bool {
+    match slot_of(fd) {
+        Some(i) => unsafe { SOCKS[i].reuse },
+        None => false,
+    }
+}
+
+/// `getsockopt(SOL_SOCKET, SO_ERROR)`: report and clear an asynchronous
+/// connect error. Returns a positive errno, or 0 when there is none.
+pub fn sock_take_error(fd: u32) -> i64 {
+    let idx = match slot_of(fd) {
+        Some(i) => i,
+        None => return task::EBADF,
+    };
+    if unsafe { SOCKS[idx].kind } != KIND_INET {
+        return 0;
+    }
+    let netd_id = unsafe { SOCKS[idx].netd_id };
+    let mut out = [0u8; 0];
+    let r = netd_call(OP_SOERROR, netd_id, 0, 0, 0, &[], &mut out);
+    if r > 0 { r } else { 0 }
 }
 
 /// `sendto(2)`. `addr == 0` means "the connected peer"; otherwise the address
 /// is the datagram/raw destination (netd decides from the socket type).
 const MSG_DONTWAIT: u16 = 0x40;
+const MSG_PEEK: u16 = 0x02;
 
 pub fn sock_sendto(
     fd: u32,
@@ -977,8 +1068,12 @@ pub fn sock_send(fd: u32, buf: *const u8, len: usize, flags: u16) -> i64 {
 pub fn poll_readiness(fd: u32, events: i16) -> i64 {
     const R_IN: i64 = 1; // readable: buffered bytes, or EOF is next up
     const R_OUT: i64 = 2; // writable: a connection can take bytes
+    const R_ERR: i64 = 4; // pending SO_ERROR (failed non-blocking connect)
+    const R_HUP: i64 = 8; // both directions closed
     const POLLIN_BIT: i16 = 0x0001; // keep in step with task::POLLIN
     const POLLOUT_BIT: i16 = 0x0004; // ...and task::POLLOUT
+    const POLLERR_BIT: i16 = 0x0008;
+    const POLLHUP_BIT: i16 = 0x0010;
 
     let idx = match slot_of(fd) {
         Some(i) => i,
@@ -1003,6 +1098,16 @@ pub fn poll_readiness(fd: u32, events: i16) -> i64 {
     if ret & R_OUT != 0 && events & POLLOUT_BIT != 0 {
         out |= POLLOUT_BIT as i64;
     }
+    // Linux reports these unconditionally: they describe socket state, not a
+    // requested event. A failed non-blocking connect is POLLERR (and still
+    // POLLOUT, so the caller's SO_ERROR check works); a fully closed stream
+    // is POLLHUP even when the caller only asked for POLLIN.
+    if ret & R_ERR != 0 {
+        out |= POLLERR_BIT as i64;
+    }
+    if ret & R_HUP != 0 {
+        out |= POLLHUP_BIT as i64;
+    }
     out
 }
 
@@ -1022,7 +1127,7 @@ pub fn sock_recv(fd: u32, buf: *mut u8, len: usize, _flags: u16) -> i64 {
     if unsafe { SOCKS[idx].kind } != KIND_INET {
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0);
+        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0, (_flags & MSG_PEEK) != 0);
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
@@ -1032,6 +1137,12 @@ pub fn sock_recv(fd: u32, buf: *mut u8, len: usize, _flags: u16) -> i64 {
     let mut fl = want as u16;
     if task::has_alarm_handler() {
         fl |= RX_INTR;
+    }
+    if fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0 {
+        fl |= RX_DONTWAIT;
+    }
+    if (_flags & MSG_PEEK) != 0 {
+        fl |= RX_PEEK;
     }
     let ret = netd_call(OP_RECV, netd_id, 0, 0, fl, &[], &mut out);
     if ret <= 0 {
@@ -1071,7 +1182,7 @@ pub fn sock_recvfrom(
         *out_port = 0;
         return unix_recv_idx(idx, unsafe {
             core::slice::from_raw_parts_mut(buf, len)
-        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0);
+        }, fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0, (_flags & MSG_PEEK) != 0);
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let want = core::cmp::min(len, MAX_XFER);
@@ -1079,6 +1190,12 @@ pub fn sock_recvfrom(
     let mut fl = want as u16;
     if task::has_alarm_handler() {
         fl |= RX_INTR;
+    }
+    if fd_nonblock(fd) || (_flags & MSG_DONTWAIT) != 0 {
+        fl |= RX_DONTWAIT;
+    }
+    if (_flags & MSG_PEEK) != 0 {
+        fl |= RX_PEEK;
     }
     let ret = netd_call(OP_RECVFROM, netd_id, 0, 0, fl, &[], &mut out);
     if ret <= 0 {
@@ -1177,7 +1294,18 @@ pub fn sock_listen(fd: u32, backlog: u32) -> i64 {
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 0];
-    netd_call(OP_LISTEN, netd_id, 0, 0, backlog as u16, &[], &mut out)
+    let r = netd_call(OP_LISTEN, netd_id, 0, 0, backlog as u16, &[], &mut out);
+    if r == 0 {
+        unsafe { SOCKS[idx].listening = true; }
+    }
+    r
+}
+
+/// `SO_ACCEPTCONN`: true for a listening socket, false for a connection.
+pub fn sock_accepting(fd: u32) -> bool {
+    let i = match slot_of(fd) { Some(i) => i, None => return false };
+    let s = unsafe { &SOCKS[i] };
+    s.kind == KIND_UNIX_LISTEN || s.listening
 }
 
 fn apply_sock_flags(fd: i64, flags: i32) {
@@ -1239,12 +1367,16 @@ pub fn sock_accept4(fd: u32, addr: *mut u8, addrlen: *mut u32, flags: i32) -> i6
     }
     let netd_id = unsafe { SOCKS[idx].netd_id };
     let mut out = [0u8; 8];
-    let ret = netd_call(OP_ACCEPT, netd_id, 0, 0, 0, &[], &mut out);
+    let nonblock = fd_nonblock(fd);
+    let ret = netd_call(OP_ACCEPT, netd_id, 0, 0, if nonblock { 1 } else { 0 }, &[], &mut out);
     if ret < 0 {
         return ret;
     }
     let new_id = ret as u32;
-    let nidx = match alloc_slot(new_id, KIND_INET) {
+    let peer_ip = u32::from_be_bytes([out[0], out[1], out[2], out[3]]);
+    let peer_port = u16::from_be_bytes([out[4], out[5]]);
+    let nidx = match alloc_slot(new_id, KIND_INET,
+                                unsafe { SOCKS[idx].stype }, unsafe { SOCKS[idx].domain }) {
         Some(i) => i,
         None => {
             let mut sink = [0u8; 0];
@@ -1257,8 +1389,23 @@ pub fn sock_accept4(fd: u32, addr: *mut u8, addrlen: *mut u32, flags: i32) -> i6
         | if (flags & SOCK_CLOEXEC) != 0 { 0x8_0000 } else { 0 };
     match crate::vfs::alloc_fd(SOCK_INODE_BASE + nidx, fd_flags) {
         Some(nfd) => {
-            // INET peer addr not available from netd accept reply yet; leave caller buffer untouched.
-            let _ = (addr, addrlen);
+            // Fill peer sockaddr_in if caller provided buffer and netd returned metadata.
+            if !addr.is_null() && !addrlen.is_null() {
+                if task::user_range_valid(addrlen as u64, 4, true) {
+                    let want = unsafe { core::ptr::read_volatile(addrlen) } as usize;
+                    let mut sa = [0u8; 16];
+                    sa[0] = 2; // AF_INET
+                    sa[2..4].copy_from_slice(&peer_port.to_be_bytes());
+                    sa[4..8].copy_from_slice(&peer_ip.to_be_bytes());
+                    let out_n = core::cmp::min(want, sa.len());
+                    if task::user_range_valid(addr as u64, out_n, true) {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(sa.as_ptr(), addr, out_n);
+                            core::ptr::write_volatile(addrlen, 16u32);
+                        }
+                    }
+                }
+            }
             nfd as i64
         }
         None => {
@@ -1335,8 +1482,10 @@ pub fn sock_socketpair(domain: i32, ty: i32, _proto: i32, sv: *mut u32) -> i64 {
     if sv.is_null() || !task::user_range_valid(sv as u64, 8, true) {
         return -task::EFAULT;
     }
-    let a = match alloc_slot(0, KIND_UNIX_CONN) { Some(i) => i, None => return -task::EMFILE };
-    let b = match alloc_slot(0, KIND_UNIX_CONN) {
+    let a = match alloc_slot(0, KIND_UNIX_CONN, 1, 1) {
+        Some(i) => i, None => return -task::EMFILE,
+    };
+    let b = match alloc_slot(0, KIND_UNIX_CONN, 1, 1) {
         Some(i) => i,
         None => { free_slot(a); return -task::EMFILE; }
     };

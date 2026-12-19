@@ -6657,10 +6657,10 @@ fn sys_getpeername(fd: u32, addr: *mut u8, lenp: *mut u32) -> i64 {
     write_sockaddr_in(addr, lenp, a, p)
 }
 
-/// `setsockopt(2)`. The stack has no tunable options a program depends on for
-/// correctness (busybox ping sets SO_RCVBUF/IP_TTL and ignores failures), so
-/// accept and ignore rather than failing the whole program.
-fn sys_setsockopt(fd: u32, _level: i32, _optname: i32,
+/// `setsockopt(2)`. Most options are accepted and ignored (busybox ping sets
+/// SO_RCVBUF/IP_TTL and ignores failures). SO_REUSEADDR is the exception: bind
+/// has to honour it, so remember it and let netd see it too.
+fn sys_setsockopt(fd: u32, level: i32, optname: i32,
                   optval: *const u8, optlen: u32) -> i64 {
     let table = match crate::vfs::get_fd_table() { Some(t) => t, None => return -EBADF };
     let ufd = fd as usize;
@@ -6668,6 +6668,11 @@ fn sys_setsockopt(fd: u32, _level: i32, _optname: i32,
     if crate::netsock::sock_family(fd) < 0 { return -ENOTSOCK; }
     if optlen > 0 && (optval.is_null() || !user_range_valid(optval as u64, optlen as usize, false)) {
         return -EFAULT;
+    }
+    if level == 1 && optname == 2 && optlen >= 4 && !optval.is_null() {
+        let mut on = 0i32;
+        unsafe { core::ptr::copy_nonoverlapping(optval, (&mut on as *mut i32) as *mut u8, 4); }
+        crate::netsock::sock_set_reuse(fd, on != 0);
     }
     0
 }
@@ -6691,13 +6696,24 @@ fn sys_getsockopt(fd: u32, level: i32, optname: i32,
     // Minimal Linux-compatible answers for common libc probes.
     match (level, optname) {
         (1, 3) => { // SOL_SOCKET, SO_TYPE
-            // Local AF_UNIX sockets are stream-only; INET facade currently exposes stream semantics.
-            val = 1; // SOCK_STREAM
+            val = crate::netsock::sock_type_domain(fd)
+                .map(|(t, _)| t as i32).unwrap_or(1);
         }
-        (1, 4) => { val = 0; } // SO_ERROR
+        (1, 39) => { // SOL_SOCKET, SO_DOMAIN
+            val = crate::netsock::sock_type_domain(fd)
+                .map(|(_, d)| d as i32).unwrap_or(2);
+        }
+        (1, 4) => { // SO_ERROR: report and clear an async connect error
+            val = crate::netsock::sock_take_error(fd) as i32;
+        }
         (1, 7) => { val = 65536; } // SO_SNDBUF
         (1, 8) => { val = 65536; } // SO_RCVBUF
-        (1, 2) => { val = 0; } // SO_REUSEADDR
+        (1, 2) => { // SO_REUSEADDR
+            val = if crate::netsock::sock_reuse(fd) { 1 } else { 0 };
+        }
+        (1, 30) => { // SO_ACCEPTCONN
+            val = if crate::netsock::sock_accepting(fd) { 1 } else { 0 };
+        }
         (1, 9) => { val = 0; } // SO_KEEPALIVE
         (6, 1) => { val = 0; } // TCP_NODELAY
         _ => {
@@ -6778,14 +6794,13 @@ fn sys_sendmsg(fd: u32, msg: *const u8, flags: i32) -> i64 {
 /// `recvmsg(2)`. The facade has no ancillary data, so this is recvfrom plus a
 /// scatter into the caller's iovec.
 fn sys_recvmsg(fd: u32, msg: *mut u8, flags: i32) -> i64 {
-    if msg.is_null() || !user_range_valid(msg as u64, 32, true) {
+    if msg.is_null() || !user_range_valid(msg as u64, 56, true) {
         return -EFAULT;
     }
-    let mut h = [0u8; 32];
-    unsafe { core::ptr::copy_nonoverlapping(msg, h.as_mut_ptr(), 32); }
+    let mut h = [0u8; 56];
+    unsafe { core::ptr::copy_nonoverlapping(msg, h.as_mut_ptr(), 56); }
     let name = u64::from_le_bytes(h[0..8].try_into().unwrap()) as *mut u8;
     // msghdr.msg_namelen is a socklen_t VALUE, not a pointer (see sys_sendmsg).
-    // Treating 16 as a pointer makes write_sockaddr_in validate address 0x10.
     let namelen = u32::from_le_bytes(h[8..12].try_into().unwrap());
     let iov = u64::from_le_bytes(h[16..24].try_into().unwrap()) as *mut u8;
     let iovcnt = u64::from_le_bytes(h[24..32].try_into().unwrap()) as usize;
@@ -6811,31 +6826,52 @@ fn sys_recvmsg(fd: u32, msg: *mut u8, flags: i32) -> i64 {
     let mut tmp = [0u8; crate::netsock::MAX_XFER];
     let family = crate::netsock::sock_family(fd);
     if family < 0 { return family as i64; }
+
+    let mut out_name_len: u32 = 0;
     let n = if family == AF_UNIX as i32 {
-        crate::netsock::sock_recv(fd, tmp.as_mut_ptr(), total, flags as u16)
+        let n = crate::netsock::sock_recv(fd, tmp.as_mut_ptr(), total, flags as u16);
+        if n >= 0 && !name.is_null() {
+            let mut sa = [0u8; SOCKADDR_UN_MAX as usize];
+            sa[0] = AF_UNIX as u8;
+            sa[1] = 0;
+            let mut peer = [0u8; 48];
+            let pn = crate::netsock::sock_unix_name(fd, true, &mut peer);
+            let copy_n = core::cmp::min(pn, sa.len().saturating_sub(2));
+            if copy_n > 0 { sa[2..2 + copy_n].copy_from_slice(&peer[..copy_n]); }
+            let full = (2 + copy_n) as u32;
+            let out_n = core::cmp::min(namelen as usize, sa.len());
+            if out_n > 0 && user_range_valid(name as u64, out_n, true) {
+                unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, out_n); }
+            }
+            out_name_len = full;
+        }
+        n
     } else {
         let mut saddr = 0u32;
         let mut sport = 0u16;
         let n = crate::netsock::sock_recvfrom(
             fd, tmp.as_mut_ptr(), total, flags as u16, &mut saddr, &mut sport,
         );
-        if n > 0 && !name.is_null() && namelen >= 16
-            && user_range_valid(name as u64, 16, true)
-        {
+        if n >= 0 && !name.is_null() {
             let mut sa = [0u8; 16];
             sa[0] = AF_INET as u8;
             sa[2..4].copy_from_slice(&sport.to_be_bytes());
             sa[4..8].copy_from_slice(&saddr.to_be_bytes());
-            unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, 16); }
+            let out_n = core::cmp::min(namelen as usize, sa.len());
+            if out_n > 0 && user_range_valid(name as u64, out_n, true) {
+                unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), name, out_n); }
+            }
+            out_name_len = 16;
         }
         n
     };
-    if n <= 0 { return n; }
-    if family == AF_UNIX as i32 && !name.is_null() && namelen >= 2
-        && user_range_valid(name as u64, 2, true)
-    {
-        let fam = AF_UNIX.to_le_bytes();
-        unsafe { core::ptr::copy_nonoverlapping(fam.as_ptr(), name, 2); }
+    if n < 0 { return n; }
+
+    // Update msg_namelen / msg_controllen / msg_flags.
+    unsafe {
+        core::ptr::write_unaligned(msg.add(8) as *mut u32, out_name_len);
+        core::ptr::write_unaligned(msg.add(40) as *mut u64, 0u64); // msg_controllen
+        core::ptr::write_unaligned(msg.add(48) as *mut i32, 0i32);  // msg_flags
     }
     scatter_recvmsg(tmp.as_ptr(), n as usize, iov, iovcnt)
 }
@@ -8672,9 +8708,20 @@ pub fn user_range_valid(addr: u64, len: usize, want_write: bool) -> bool {
 
 const POLLIN: i16 = 0x0001;
 const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
 const POLLNVAL: i16 = 0x0020;
 
 fn poll_fd_readiness(fd: u32, events: i16, revents_ptr: *mut i16) -> i16 {
+    // POSIX: a negative fd in pollfd is ignored and its revents MUST be
+    // cleared. nc_bloaty disables a finished direction by setting
+    // pfds[i].fd = -1; treating that as POLLNVAL made it see the entry as
+    // readable forever, so after stdin EOF it called shutdown(SHUT_WR) and
+    // read(STDIN) in an endless loop instead of exiting on the peer's FIN.
+    if (fd as i32) < 0 {
+        unsafe { core::ptr::write_volatile(revents_ptr, 0); }
+        return 0;
+    }
     let inode_fd = match crate::vfs::fd_to_inode(fd as usize) {
         Some(f) => f,
         None => {
@@ -8757,6 +8804,9 @@ fn sys_poll(fds: u64, nfds: u64, timeout: i32) -> i64 {
     let mut sleeps_socket = false;
     for i in 0..nfds as usize {
         let fd = unsafe { core::ptr::read_volatile((fds + i as u64 * 8) as *const u32) };
+        if (fd as i32) < 0 {
+            continue;
+        }
         if let Some(f) = crate::vfs::fd_to_inode(fd as usize) {
             if crate::netsock::sock_idx_of(f.inode_idx).is_some() {
                 sleeps_socket = true;
