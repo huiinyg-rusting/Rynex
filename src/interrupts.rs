@@ -227,6 +227,13 @@ pub extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, cod
     crate::serial::write_str(" rsp=0x");
     let raw_rsp: u64 = unsafe { core::ptr::read_volatile((&frame as *const InterruptStackFrame as *const u64).add(3)) };
     crate::serial::write_hex(raw_rsp);
+    if raw_cs_val & 3 == 0 {
+        let raw_ss: u64 = unsafe { core::ptr::read_volatile((&frame as *const InterruptStackFrame as *const u64).add(4)) };
+        crate::serial::write_str(" ss=0x");
+        crate::serial::write_hex(raw_ss & 0xFFFF);
+        crate::serial::write_str(" tid=");
+        crate::serial::write_dec(crate::task::current_task_id());
+    }
 
     // Detect musl a_crash (hlt in user mode) — musl uses HLT as abort
     let is_user = (raw_cs_val & 3) == 3;

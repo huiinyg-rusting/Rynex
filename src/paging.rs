@@ -516,6 +516,33 @@ impl PageTableManager {
         }
     }
 
+    /// Return the access flags of the present leaf covering `virt` (4K PTE or
+    /// 2M huge PDE). Used to distinguish stale kernel identity mappings from
+    /// legitimate user protection faults.
+    pub fn page_flags_at(pml4: u64, virt: u64) -> Option<u64> {
+        let vpn = [
+            ((virt >> 39) & 0x1FF) as usize,
+            ((virt >> 30) & 0x1FF) as usize,
+            ((virt >> 21) & 0x1FF) as usize,
+            ((virt >> 12) & 0x1FF) as usize,
+        ];
+        unsafe {
+            let pml4e = (*(pml4 as *const PageTable)).0[vpn[0]];
+            if pml4e & PTE_PRESENT == 0 { return None; }
+            let pdpt = (pml4e & PTE_ADDR_MASK) as *const PageTable;
+            let pdpte = (*pdpt).0[vpn[1]];
+            if pdpte & PTE_PRESENT == 0 { return None; }
+            let pd = (pdpte & PTE_ADDR_MASK) as *const PageTable;
+            let pde = (*pd).0[vpn[2]];
+            if pde & PTE_PRESENT == 0 { return None; }
+            if pde & PTE_HUGE != 0 { return Some(pde & 0xFFF); }
+            let pt = (pde & PTE_ADDR_MASK) as *const PageTable;
+            let pte = (*pt).0[vpn[3]];
+            if pte & PTE_PRESENT == 0 { return None; }
+            Some(pte & 0xFFF)
+        }
+    }
+
     fn alloc_page() -> Result<u64, &'static str> {
         let alloc = { &mut *crate::memory::allocator() };
         // Intermediate paging structures are page-table pages, not generic data.
@@ -2007,6 +2034,15 @@ pub fn page_fault_resolve(cr2: u64, code_bits: u64, cpl: u64) -> bool {
             return true;
         }
         return false;
+    }
+
+    // Present protection fault: a stale kernel-only boot identity mapping can
+    // overlap a user VMA (brk grows lazily and may not preallocate every page).
+    // Replace the leaf with a fresh user mapping from the owning VMA.
+    if cpl == 3 && is_present {
+        if crate::task::handle_present_vma_fault(task_pml4, cr2) {
+            return true;
+        }
     }
 
     false

@@ -132,6 +132,16 @@ pub fn set_current_comm(name: &[u8]) {
     task_mut(id).comm[len] = 0;
 }
 
+/// Copy the running task's executable path into `out`. Returns byte count.
+pub unsafe fn current_task_copy_exe_path(out: &mut [u8; 256]) -> usize {
+    let id = cur_task().load(Ordering::SeqCst);
+    if id == 0 { return 0; }
+    let idx = task_idx(id);
+    let n = TASKS[idx].exe_path_len.min(256);
+    if n > 0 { out[..n].copy_from_slice(&TASKS[idx].exe_path[..n]); }
+    n
+}
+
 pub const KERNEL_CODE_SELECTOR: u64 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u64 = 0x10;
 pub const USER_CODE_SELECTOR: u64 = 0x20;
@@ -314,6 +324,10 @@ pub struct Task {
     pub cwd: [u8; 256],
     pub cwd_len: usize,
 
+    // Full path of the executable image (for /proc/self/exe).
+    pub exe_path: [u8; 256],
+    pub exe_path_len: usize,
+
     // Privilege bitmask granted to this task (bug 15). Gates privileged
     // syscalls (phys_map, dma_alloc, pci, port_io, irq, reboot) that would
     // otherwise let any user process read/write arbitrary physical memory.
@@ -435,6 +449,8 @@ blocked_on: 0,
             comm: [0; 16],
             cwd: [0; 256],
             cwd_len: 0,
+            exe_path: [0; 256],
+            exe_path_len: 0,
             privileges: 0,
             wakeup_tick: 0,
             alarm_deadline: 0,
@@ -2430,6 +2446,7 @@ pub const SYS_pipe2: u64 = 293;
 pub const SYS_sched_yield: u64 = 24;
 pub const SYS_dup: u64 = 32;
 pub const SYS_dup2: u64 = 33;
+pub const SYS_pause: u64 = 34;
 pub const SYS_nanosleep: u64 = 35;
 pub const SYS_getpid: u64 = 39;
 
@@ -2498,8 +2515,10 @@ pub const SYS_set_tid_address: u64 = 218;
 pub const SYS_clock_gettime: u64 = 228;
 pub const SYS_clock_nanosleep: u64 = 230;
 pub const SYS_exit_group: u64 = 231;
-pub const SYS_set_robust_list: u64 = 274;
+pub const SYS_set_robust_list: u64 = 273;
+pub const SYS_get_robust_list: u64 = 274;
 pub const SYS_futex: u64 = 202;
+pub const SYS_rseq: u64 = 334;
 
 // Linux clone flags (x86_64)
 pub const CLONE_VM: u64         = 0x00000100;
@@ -2527,6 +2546,7 @@ pub const SYS_statfs: u64 = 137;
 pub const SYS_fstatfs: u64 = 138;
 pub const SYS_getrlimit: u64 = 97;
 pub const SYS_setrlimit: u64 = 160;
+pub const SYS_prlimit64: u64 = 302;
 pub const SYS_mknod: u64 = 133;
 pub const SYS_chmod: u64 = 90;
 pub const SYS_fchmod: u64 = 91;
@@ -2648,6 +2668,7 @@ pub extern "C" fn syscall_handler(
         SYS_pipe => sys_pipe(arg1 as *mut u32),
         SYS_pipe2 => sys_pipe2(arg1 as *mut u32, arg2 as i32),
         SYS_dup2 => sys_dup2(arg1 as u32, arg2 as u32),
+        SYS_pause => sys_pause(),
         SYS_nanosleep => sys_nanosleep(arg1 as *const u64, arg2 as *mut u64),
         SYS_arch_prctl => sys_arch_prctl(arg1 as u64, arg2 as u64),
         SYS_prctl => sys_prctl(arg1 as i32, arg2 as u64, arg3 as u64, arg4 as u64, arg5 as u64),
@@ -2693,8 +2714,10 @@ SYS_gettimeofday => sys_gettimeofday(arg1 as *mut u64, arg2 as *mut u64),
         SYS_clock_gettime => sys_clock_gettime(arg1 as u64, arg2 as *mut u8),
         SYS_clock_nanosleep => sys_clock_nanosleep(arg1 as u64, arg2 as u32, arg3 as *const u64, arg4 as *mut u64),
         SYS_exit_group => sys_exit(arg1 as i32),
-        SYS_set_robust_list => 0,
+        SYS_set_robust_list => sys_set_robust_list(arg1 as u64, arg2 as usize),
+        SYS_get_robust_list => sys_get_robust_list(arg1 as i32, arg2 as *mut u64, arg3 as *mut usize),
         SYS_getrandom => sys_getrandom(arg1 as *mut u8, arg2 as usize, arg3 as u32),
+        SYS_rseq => sys_rseq(arg1 as *const u8, arg2 as u32, arg3 as i32, arg4 as u32),
         SYS_rt_sigaction => sys_rt_sigaction(arg1 as i32, arg2 as u64, arg3 as u64),
         SYS_rt_sigprocmask => sys_rt_sigprocmask(arg1 as i32, arg2 as u64, arg3 as u64),
         SYS_rt_sigreturn => sys_rt_sigreturn(),
@@ -2712,6 +2735,7 @@ SYS_gettimeofday => sys_gettimeofday(arg1 as *mut u64, arg2 as *mut u64),
         SYS_fstatfs => sys_fstatfs(arg1 as u32, arg2 as *mut u8),
         SYS_getrlimit => sys_getrlimit(arg1 as u32, arg2 as *mut u8),
         SYS_setrlimit => sys_setrlimit(arg1 as u32, arg2 as *mut u8),
+        SYS_prlimit64 => sys_prlimit64(arg1 as i32, arg2 as u32, arg3 as *const u8, arg4 as *mut u8),
         SYS_mknod => sys_mknod(arg1 as *const u8, arg2 as u32, arg3 as u64),
         SYS_chmod => sys_chmod(arg1 as *const u8, arg2 as u32),
         SYS_fchmod => sys_fchmod(arg1 as u32, arg2 as u32),
@@ -2767,21 +2791,17 @@ SYS_gettimeofday => sys_gettimeofday(arg1 as *mut u64, arg2 as *mut u64),
         SYS_rynex_irq_wait => sys_irq_wait(arg1 as u8, arg2 as u64),
         SYS_reboot => sys_reboot(arg1 as u32, arg2 as u32, arg3 as u32),
         _ => {
-            // Print first unknown syscall
-            static ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-            if !ONCE.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                serial::write_str("SYS: unknown ");
-                serial::write_dec(syscall_num);
-                serial::write_str(" a1=0x");
-                serial::write_hex(arg1);
-                serial::write_str(" a2=0x");
-                serial::write_hex(arg2);
-                serial::write_str(" a3=0x");
-                serial::write_hex(arg3);
-                serial::write_str(" rip=0x");
-                serial::write_hex(unsafe { SYSCALL_USER_RIP });
-                serial::write_str("\n");
-            }
+            serial::write_str("SYS: unknown ");
+            serial::write_dec(syscall_num);
+            serial::write_str(" a1=0x");
+            serial::write_hex(arg1);
+            serial::write_str(" a2=0x");
+            serial::write_hex(arg2);
+            serial::write_str(" a3=0x");
+            serial::write_hex(arg3);
+            serial::write_str(" rip=0x");
+            serial::write_hex(unsafe { SYSCALL_USER_RIP });
+            serial::write_str("\n");
             -ENOSYS
         },
     };
@@ -4941,6 +4961,11 @@ fn sys_mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, _offse
     let requested = if addr.is_null() { 0 } else { (addr as u64) & !0xFFF };
     if length == 0 { return -EINVAL; }
     let size = ((length + 0xFFF) & !0xFFF) as u64;
+    // Avoid reserving absurd regions that glibc/malloc may probe for; this is
+    // a small-RAM kernel and touching them would OOM-kill the task.
+    if size > 0x1000_0000 {
+        return -ENOMEM;
+    }
     if requested >= USER_VA_LIMIT || size > USER_VA_LIMIT - requested {
         return -ENOMEM;
     }
@@ -4974,7 +4999,7 @@ fn sys_mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, _offse
         } else if fixed {
             requested
         } else {
-            let mut candidate = requested;
+            let mut candidate = requested.max(crate::elf::USER_IMAGE_BASE);
             loop {
                 if candidate + size > USER_VA_LIMIT { return -ENOMEM; }
                 match vma_first_overlap_end(pml4, candidate, candidate + size) {
@@ -5267,6 +5292,8 @@ fn sys_fork() -> i64 {
             comm: parent.comm,
             cwd: parent.cwd,
             cwd_len: parent.cwd_len,
+            exe_path: parent.exe_path,
+            exe_path_len: parent.exe_path_len,
             privileges: parent.privileges,
             wakeup_tick: 0,
             alarm_deadline: 0,
@@ -5482,6 +5509,8 @@ fn sys_clone(flags: u64, child_stack: u64, parent_tidptr: *mut u64,
             comm: parent.comm,
             cwd: parent.cwd,
             cwd_len: parent.cwd_len,
+            exe_path: parent.exe_path,
+            exe_path_len: parent.exe_path_len,
             privileges: parent.privileges,
             wakeup_tick: 0,
             alarm_deadline: 0,
@@ -5824,8 +5853,10 @@ fn sys_execve(pathname: *const u8, argv: u64, _envp: u64) -> i64 {
                     aux!(4, info.phentsize as u64); // AT_PHENT
                     aux!(3, info.phdr_user);   // AT_PHDR
 
-                    // AT_TLS (27): TLS base address - critical for musl's dynamic linker
-                    aux!(27, USER_TLS_VADDR);
+                    // No AT_TLS exists in the Linux ABI: tag 27 is
+                    // AT_RSEQ_FEATURE_SIZE. Passing USER_TLS_VADDR there makes
+                    // glibc size its static TLS block to ~4 GiB and abort.
+                    // musl uses ARCH_SET_FS instead, so omit 27/28 (rseq).
 
                     // AT_SYSINFO_EHDR (33): musl's loader parses this as a real
                     // vDSO ELF header (reads e_phoff/e_phnum from offset 0x20).
@@ -5897,8 +5928,10 @@ fn sys_execve(pathname: *const u8, argv: u64, _envp: u64) -> i64 {
                     aux!(4, info.phentsize as u64); // AT_PHENT
                     aux!(3, info.phdr_user);   // AT_PHDR
 
-                    // AT_TLS (27): TLS base address - critical for musl's dynamic linker
-                    aux!(27, USER_TLS_VADDR);
+                    // No AT_TLS exists in the Linux ABI: tag 27 is
+                    // AT_RSEQ_FEATURE_SIZE. Passing USER_TLS_VADDR there makes
+                    // glibc size its static TLS block to ~4 GiB and abort.
+                    // musl uses ARCH_SET_FS instead, so omit 27/28 (rseq).
 
                     // AT_SYSINFO_EHDR (33): musl's loader parses this as a real
                     // vDSO ELF header (reads e_phoff/e_phnum from offset 0x20).
@@ -6010,6 +6043,14 @@ fn sys_execve(pathname: *const u8, argv: u64, _envp: u64) -> i64 {
                 // whitelist entry (netd needs PRIV_ALL_DRIVER to talk PCI).
                 let mut norm = [0u8; 256];
                 let nlen = crate::vfs::normalize_path(&path_buf[..len], &mut norm).unwrap_or(0);
+                if nlen > 0 {
+                    TASKS[idx].exe_path[..nlen].copy_from_slice(&norm[..nlen]);
+                    TASKS[idx].exe_path_len = nlen;
+                } else {
+                    let plen = core::cmp::min(len, 256);
+                    TASKS[idx].exe_path[..plen].copy_from_slice(&path_buf[..plen]);
+                    TASKS[idx].exe_path_len = plen;
+                }
                 TASKS[idx].privileges = if nlen > 0 {
                     privileges_for_path(&norm[..nlen])
                 } else {
@@ -6296,20 +6337,25 @@ pub fn sys_sleep(ticks: u64) -> i64 {
 
 // ── Brk ───────────────────────────────────────────────────────────
 
+/// Low virtual addresses >= 0x8000000 are kernel BSS/IST stacks inside GRUB's
+/// identity map, up to the user image base. Never let user VMAs (brk or low
+/// hinted mmap) grow into that window.
+const KERNEL_IDENTITY_BLOCK_START: u64 = 0x07E0_0000;
+/// Cap brk below the mmap allocation window (0x7000_0000).
+const USER_BRK_LIMIT: u64 = 0x6000_0000;
+
 fn sys_brk(addr: u64) -> i64 {
     let id = cur_task().load(Ordering::SeqCst);
     if id == 0 { return -EINVAL; }
 
     unsafe {
         let idx = task_idx(id);
-        serial::write_str("BRK addr=0x");
-        serial::write_hex(addr);
-        serial::write_str(" cur=0x");
-        serial::write_hex(TASKS[idx].brk_end);
-        serial::write_str("\n");
-
         // If addr is 0, return current brk_end (SYS_brk(0) query)
         if addr == 0 {
+            return TASKS[idx].brk_end as i64;
+        }
+        if addr > USER_BRK_LIMIT {
+            // Linux brk returns the unchanged program break on failure.
             return TASKS[idx].brk_end as i64;
         }
 
@@ -6354,32 +6400,11 @@ fn sys_brk(addr: u64) -> i64 {
             }
         }
 
-        // Pre-allocate zeroed pages for the extended brk range to overwrite
-        // stale identity-map PTEs inherited from the bootloader (PML4[0]).
-        if addr > old_end {
-            let cr3: u64;
-            core::arch::asm!("mov {}, cr3", out(reg) cr3);
-            let start_page = crate::memory::buddy::page_align_down(old_end);
-            let end_page = crate::memory::buddy::page_align_up(addr);
-            let mut page = start_page;
-            while page < end_page {
-                let phys = {
-                    let alloc = &mut *crate::memory::allocator();
-                    alloc.alloc(0)
-                };
-                if let Some(phys) = phys {
-                    core::ptr::write_bytes(phys as *mut u8, 0, 4096);
-                    let flags = crate::paging::PTE_PRESENT
-                        | crate::paging::PTE_WRITABLE
-                        | crate::paging::PTE_USER
-                        | crate::paging::PTE_NO_EXECUTE;
-                    if crate::paging::PageTableManager::map_into(cr3, page, phys, flags).is_ok() {
-                        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
-                    }
-                }
-                page += 4096;
-            }
-        }
+        // brk is a VMA range only: pages are materialised on first write by
+        // handle_demand_page. Eagerly allocating every page here makes a
+        // single large brk request (static glibc asks for ~4 GiB) burn the
+        // allocator and can corrupt syscall state; it is also unnecessary
+        // because Linux brk is lazy.
 
         addr as i64
     }
@@ -7750,6 +7775,37 @@ fn sys_rt_sigsuspend(mask_set: u64) -> i64 {
     -EINTR
 }
 
+fn sys_pause() -> i64 {
+    let id = current_task_id();
+    if id == 0 { return -EINVAL; }
+    let idx = task_idx(id);
+    let ready_now = {
+        let _g = crate::spinlock::RawSpin::lock(&SIGNAL_LOCK);
+        let t = unsafe { &mut TASKS[idx] };
+        let mut any = false;
+        for sig in 1..SIGNAL_COUNT {
+            let bit = 1u64 << sig;
+            if t.sig_pending & bit != 0 && (t.sig_blocked >> sig) & 1 == 0 {
+                let act = t.sig_handlers[sig];
+                if act.handler != SIG_IGN as u64 {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        if !any {
+            t.blocked_on = SIGSUSPEND_MAGIC;
+            t.state = TaskState::Blocked;
+        }
+        any
+    };
+    if ready_now {
+        return -EINTR;
+    }
+    force_schedule();
+    -EINTR
+}
+
 fn sys_rt_sigreturn() -> i64 {
     let _g = crate::spinlock::RawSpin::lock(&SIGNAL_LOCK);
     unsafe {
@@ -8365,6 +8421,19 @@ fn sys_setrlimit(_resource: u32, buf: *mut u8) -> i64 {
     0
 }
 
+fn sys_prlimit64(pid: i32, resource: u32, new_limit: *const u8, old_limit: *mut u8) -> i64 {
+    let _ = pid; // only current process for now
+    if !old_limit.is_null() {
+        let r = sys_getrlimit(resource, old_limit);
+        if r < 0 { return r; }
+    }
+    if !new_limit.is_null() {
+        if !user_range_valid(new_limit as u64, 16, false) { return -EFAULT; }
+        // accept but ignore, like setrlimit
+    }
+    0
+}
+
 fn sys_mknod(pathname: *const u8, mode: u32, dev: u64) -> i64 {
     if pathname.is_null() { return -EFAULT; }
     let name = { cstr_from_ptr(pathname) };
@@ -8636,6 +8705,7 @@ pub fn sanitize_task_pml4s() {
 pub fn handle_demand_page(pml4: u64, cr2: u64) -> bool {
     let id = cur_task().load(Ordering::SeqCst);
     if id == 0 { return false; }
+    if (KERNEL_IDENTITY_BLOCK_START..crate::elf::USER_IMAGE_BASE).contains(&(cr2 & !0xFFF)) { return false; }
     unsafe {
         // The pool is keyed by pml4, so a VMA registered by any CLONE_VM
         // sibling is found here directly; this is what made the mallocng
@@ -8645,7 +8715,14 @@ pub fn handle_demand_page(pml4: u64, cr2: u64) -> bool {
             let alloc = &mut *crate::memory::allocator();
             let phys = match alloc.alloc(0) {
                 Some(p) => p,
-                None => return false,
+                None => {
+                    crate::serial::write_str("DEMAND: OOM pml4=0x");
+                    crate::serial::write_hex(pml4);
+                    crate::serial::write_str(" cr2=0x");
+                    crate::serial::write_hex(cr2);
+                    crate::serial::write_str("\n");
+                    return false;
+                }
             };
             // Zero the page so heap metadata (musl malloc) works correctly
             core::ptr::write_bytes(phys as *mut u8, 0, 4096);
@@ -8653,8 +8730,54 @@ pub fn handle_demand_page(pml4: u64, cr2: u64) -> bool {
             // VMA_SHARED_FLAG is a bookkeeping bit, never a valid PTE bit.
             let pte_flags = vma.flags & !VMA_SHARED_FLAG;
             if crate::paging::PageTableManager::map_into(pml4, page_addr, phys, pte_flags).is_err() {
+                crate::serial::write_str("DEMAND: map failed pml4=0x");
+                crate::serial::write_hex(pml4);
+                crate::serial::write_str(" cr2=0x");
+                crate::serial::write_hex(cr2);
+                crate::serial::write_str("\n");
                 return false;
             }
+            // brk lives at low virtual addresses that the bootloader also
+            // identity-mapped. Without an invlpg the CPU can keep serving the
+            // old (kernel-only) translation and fault again on the same page.
+            core::arch::asm!("invlpg [{}]", in(reg) page_addr, options(nostack, preserves_flags));
+            return true;
+        }
+        crate::serial::write_str("DEMAND: no vma pml4=0x");
+        crate::serial::write_hex(pml4);
+        crate::serial::write_str(" cr2=0x");
+        crate::serial::write_hex(cr2);
+        crate::serial::write_str("\n");
+    }
+    false
+}
+
+/// Replace a stale present mapping inside a valid VMA.
+/// This covers bootloader identity-map leaves (present, !USER) that overlap a
+/// lazily-grown brk range: the page is present so demand paging is not
+/// reached, but user access faults with a protection violation.
+pub fn handle_present_vma_fault(pml4: u64, cr2: u64) -> bool {
+    let id = cur_task().load(Ordering::SeqCst);
+    if id == 0 { return false; }
+    if (KERNEL_IDENTITY_BLOCK_START..crate::elf::USER_IMAGE_BASE).contains(&(cr2 & !0xFFF)) { return false; }
+    // Only handle the narrow stale-identity case: leaf (4K PTE or 2M huge PDE)
+    // is present but not USER. Do not replace legitimate user mappings.
+    let Some(leaf_flags) = crate::paging::PageTableManager::page_flags_at(pml4, cr2) else { return false; };
+    if leaf_flags & crate::paging::PTE_USER != 0 { return false; }
+    unsafe {
+        if let Some(vma) = vma_find(pml4, cr2) {
+            let alloc = &mut *crate::memory::allocator();
+            let phys = match alloc.alloc(0) {
+                Some(p) => p,
+                None => return false,
+            };
+            core::ptr::write_bytes(phys as *mut u8, 0, 4096);
+            let page_addr = cr2 & !0xFFF;
+            let pte_flags = vma.flags & !VMA_SHARED_FLAG;
+            if crate::paging::PageTableManager::map_into(pml4, page_addr, phys, pte_flags).is_err() {
+                return false;
+            }
+            core::arch::asm!("invlpg [{}]", in(reg) page_addr, options(nostack, preserves_flags));
             return true;
         }
     }
@@ -9055,6 +9178,28 @@ fn sys_getrandom(buf: *mut u8, len: usize, _flags: u32) -> i64 {
     len as i64
 }
 
+fn sys_rseq(_rseq: *const u8, _rseq_len: u32, _flags: i32, _sig: u32) -> i64 {
+    // Minimal stub: glibc falls back when rseq is unavailable.
+    -ENOSYS
+}
+
+fn sys_set_robust_list(head: u64, len: usize) -> i64 {
+    let _ = (head, len);
+    0
+}
+
+fn sys_get_robust_list(_pid: i32, head_ptr: *mut u64, len_ptr: *mut usize) -> i64 {
+    if !head_ptr.is_null() {
+        if !user_range_valid(head_ptr as u64, 8, true) { return -EFAULT; }
+        unsafe { core::ptr::write_volatile(head_ptr, 0); }
+    }
+    if !len_ptr.is_null() {
+        if !user_range_valid(len_ptr as u64, 8, true) { return -EFAULT; }
+        unsafe { core::ptr::write_volatile(len_ptr, 24); }
+    }
+    0
+}
+
 // ── Test / Demo ──────────────────────────────────────────────────
 
 /// Create /bin/<applet> symlinks -> /bin/busybox so PATH lookup can find
@@ -9156,6 +9301,9 @@ pub fn boot_userland() {
                                         let len = core::cmp::min(name.len(), 15);
                                         TASKS[idx].comm[..len].copy_from_slice(&name[..len]);
                                         TASKS[idx].comm[len] = 0;
+                                        let exe = b"/bin/init";
+                                        TASKS[idx].exe_path[..exe.len()].copy_from_slice(exe);
+                                        TASKS[idx].exe_path_len = exe.len();
                                     }
                                 } else {
                                     serial::write_str("TASK: create_user_task returned None!\n");

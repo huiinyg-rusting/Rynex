@@ -208,6 +208,12 @@ fn map_page_into(pml4: u64, virt: u64, phys: u64, flags: u64) -> Result<(), &'st
     PageTableManager::map_into(pml4, virt, phys, flags)
 }
 
+/// User ELF images load here, above the kernel's identity-mapped BSS
+/// (0x100000..0x9282000). Any user VA inside that low window aliases kernel
+/// statics through GRUB's identity map, corrupting both user globals and
+/// kernel state (observed as ~4 GiB bogus glibc TLS sizes and GPFs).
+pub const USER_IMAGE_BASE: u64 = 0x2000_0000;
+
 pub fn load_elf(data: &[u8]) -> Result<ElfLoadInfo, &'static str> {
     if data.len() >= 16 {
         let e_type = u16::from_le_bytes([data[16], data[17]]);
